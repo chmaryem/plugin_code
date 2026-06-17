@@ -1,0 +1,486 @@
+{
+  "name": "code-auditor-vscode",
+  "displayName": "Code Auditor AI",
+  "description": "Intelligent code analysis powered by RAG, Knowledge Graph, and multi-agent LLM pipeline",
+  "version": "0.1.7",
+  "publisher": "code-auditor",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Linters",
+    "Testing",
+    "Other"
+  ],
+  "keywords": [
+    "code-analysis",
+    "ai",
+    "rag",
+    "linter",
+    "security",
+    "chat",
+    "developer-assistant",
+    "ci-cd",
+    "git",
+    "tests"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onStartupFinished",
+    "onUri",
+    "onLanguage:python",
+    "onLanguage:java",
+    "onLanguage:javascript",
+    "onLanguage:typescript"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "codeAuditor.analyzeFile",
+        "title": "Analyze Current File",
+        "category": "Code Auditor",
+        "icon": "$(search)"
+      },
+      {
+        "command": "codeAuditor.analyzeProject",
+        "title": "Analyze Entire Project",
+        "category": "Code Auditor",
+        "icon": "$(project)"
+      },
+      {
+        "command": "codeAuditor.startWatch",
+        "title": "Start Watch Mode",
+        "category": "Code Auditor",
+        "icon": "$(eye)"
+      },
+      {
+        "command": "codeAuditor.stopWatch",
+        "title": "Stop Watch Mode",
+        "category": "Code Auditor",
+        "icon": "$(eye-closed)"
+      },
+      {
+        "command": "codeAuditor.generateTests",
+        "title": "Generate Tests for Current File",
+        "category": "Code Auditor",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "codeAuditor.openDashboard",
+        "title": "Open Dashboard",
+        "category": "Code Auditor",
+        "icon": "$(dashboard)"
+      },
+      {
+        "command": "codeAuditor.gitStatus",
+        "title": "Git Session Status",
+        "category": "Code Auditor",
+        "icon": "$(git-commit)"
+      },
+      {
+        "command": "codeAuditor.gitConflicts",
+        "title": "Smart Git: Resolve Conflicts (Dry-run)",
+        "category": "Code Auditor",
+        "icon": "$(git-merge)"
+      },
+      {
+        "command": "codeAuditor.scanSecrets",
+        "title": "Smart Git: Scan Staged Files for Secrets",
+        "category": "Code Auditor",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "codeAuditor.lintCommit",
+        "title": "Smart Git: Lint Commit Message",
+        "category": "Code Auditor",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "codeAuditor.testImpact",
+        "title": "Smart Git: Analyze Test Impact",
+        "category": "Code Auditor",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "codeAuditor.restartServer",
+        "title": "Restart Backend Server",
+        "category": "Code Auditor",
+        "icon": "$(debug-restart)"
+      },
+      {
+        "command": "codeAuditor.openChat",
+        "title": "Open Chat",
+        "category": "Code Auditor",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "codeAuditor.openConsole",
+        "title": "Open Watch Panel",
+        "category": "Code Auditor",
+        "icon": "$(eye)"
+      },
+      {
+        "command": "codeAuditor.openWatchPanel",
+        "title": "Open Watch Panel",
+        "category": "Code Auditor",
+        "icon": "$(eye)"
+      },
+      {
+        "command": "codeAuditor.askCurrentFile",
+        "title": "Ask About Current File",
+        "category": "Code Auditor",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "codeAuditor.showIssueQuickPick",
+        "title": "Show Issue Actions",
+        "category": "Code Auditor",
+        "icon": "$(list-unordered)"
+      },
+      {
+        "command": "codeAuditor.applyInlineFix",
+        "title": "Apply Inline Fix",
+        "category": "Code Auditor",
+        "icon": "$(check)"
+      },
+      {
+        "command": "codeAuditor.showAllIssuesQuickPick",
+        "title": "Show All Issues in File",
+        "category": "Code Auditor",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "codeAuditor.navigateImpactedFiles",
+        "title": "Navigate to Impacted Files",
+        "category": "Code Auditor",
+        "icon": "$(references)"
+      },
+      {
+        "command": "codeAuditor.reviewKbSuggestions",
+        "title": "Review Learned Patterns",
+        "category": "Code Auditor",
+        "icon": "$(lightbulb)"
+      },
+      {
+        "command": "codeAuditor.generateCommitMessage",
+        "title": "Generate Commit Message",
+        "category": "Code Auditor",
+        "icon": "$(git-commit)"
+      },
+      {
+        "command": "codeAuditor.browseFileIssues",
+        "title": "Browse File Issues",
+        "category": "Code Auditor",
+        "icon": "$(list-unordered)"
+      },
+      {
+        "command": "codeAuditor.keepInlineFix",
+        "title": "Keep & Save Fix",
+        "category": "Code Auditor",
+        "icon": "$(check)"
+      },
+      {
+        "command": "codeAuditor.undoInlineFix",
+        "title": "Undo Fix",
+        "category": "Code Auditor",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "codeAuditor.testInlineCompletion",
+        "title": "Test Inline Completion (Debug)",
+        "category": "Code Auditor",
+        "icon": "$(debug-alt)"
+      },
+      {
+        "command": "codeAuditor.signIn",
+        "title": "Sign In",
+        "category": "Code Auditor",
+        "icon": "$(sign-in)"
+      },
+      {
+        "command": "codeAuditor.signOut",
+        "title": "Sign Out",
+        "category": "Code Auditor",
+        "icon": "$(sign-out)"
+      },
+      {
+        "command": "codeAuditor.authStatus",
+        "title": "Authentication Status",
+        "category": "Code Auditor",
+        "icon": "$(account)"
+      },
+      {
+        "command": "codeAuditor.previewIssueFix",
+        "title": "Preview & Apply Fix",
+        "category": "Code Auditor",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "codeAuditor.runTests",
+        "title": "Write & Run Tests",
+        "category": "Code Auditor",
+        "icon": "$(play)"
+      },
+      {
+        "command": "codeAuditor.generateTestsIncremental",
+        "title": "Add Missing Tests",
+        "category": "Code Auditor",
+        "icon": "$(diff-added)"
+      },
+      {
+        "command": "codeAuditor.removeTestResult",
+        "title": "Remove from Tests Panel",
+        "category": "Code Auditor",
+        "icon": "$(close)"
+      },
+      {
+        "command": "codeAuditor.clearTestResults",
+        "title": "Clear All Test Results",
+        "category": "Code Auditor",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "codeAuditor.showNotifications",
+        "title": "Pending Approvals",
+        "category": "Code Auditor",
+        "icon": "$(bell-dot)"
+      },
+      {
+        "command": "codeAuditor.hardenFile",
+        "title": "Harden This File (Agentic)",
+        "category": "Code Auditor",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "codeAuditor.hardenKeep",
+        "title": "Keep & Apply Hardening Fix",
+        "category": "Code Auditor",
+        "icon": "$(check)"
+      },
+      {
+        "command": "codeAuditor.hardenReject",
+        "title": "Reject Hardening Fix",
+        "category": "Code Auditor",
+        "icon": "$(close)"
+      },
+      {
+        "command": "codeAuditor.hardenSkip",
+        "title": "Skip Hardening Issue",
+        "category": "Code Auditor",
+        "icon": "$(debug-step-over)"
+      },
+      {
+        "command": "codeAuditor.stopHardening",
+        "title": "Stop Hardening Agent",
+        "category": "Code Auditor",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "codeAuditor.hardenShowDiff",
+        "title": "Show Hardening Fix Diff",
+        "category": "Code Auditor",
+        "icon": "$(diff)"
+      }
+    ],
+    "configuration": {
+      "title": "Code Auditor",
+      "properties": {
+        "codeAuditor.serverUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8765",
+          "description": "FastAPI backend server URL."
+        },
+        "codeAuditor.pythonPath": {
+          "type": "string",
+          "default": "python",
+          "description": "Path to the Python executable used to start the backend server."
+        },
+        "codeAuditor.backendPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the code_auditor backend folder. Auto-detected if left empty."
+        },
+        "codeAuditor.autoStart": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically start the backend server when the extension activates."
+        },
+        "codeAuditor.analyzeOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Analyze the active file automatically on every save."
+        },
+        "codeAuditor.enableInlineCompletion": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable real-time inline code completion (Copilot-style, powered by fast Groq inference)."
+        },
+        "codeAuditor.enableProactiveSuggestions": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable proactive suggestions while you type."
+        },
+        "codeAuditor.defaultBaseBranch": {
+          "type": "string",
+          "default": "main",
+          "description": "Default base branch for Smart Git operations."
+        },
+        "codeAuditor.defaultRepo": {
+          "type": "string",
+          "default": "",
+          "description": "Default GitHub repository in owner/repo format."
+        },
+        "codeAuditor.sonarProjectKey": {
+          "type": "string",
+          "default": "",
+          "description": "Default SonarCloud project key."
+        }
+      }
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "codeAuditorPanel",
+          "title": "Code Auditor",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "codeAuditorPanel": [
+        {
+          "id": "codeAuditorIssues",
+          "name": "Issues",
+          "icon": "$(warning)"
+        },
+        {
+          "id": "codeAuditorTests",
+          "name": "Tests",
+          "icon": "$(beaker)"
+        },
+        {
+          "id": "codeAuditorSmartGit",
+          "name": "Smart Git",
+          "icon": "$(git-merge)"
+        },
+        {
+          "id": "codeAuditorHardening",
+          "name": "Hardening Agent",
+          "icon": "$(sparkle)"
+        },
+        {
+          "id": "codeAuditorChatSidebar",
+          "name": "Chat",
+          "type": "webview",
+          "icon": "$(comment-discussion)"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "codeAuditor.openChat",
+        "key": "ctrl+shift+i",
+        "mac": "cmd+shift+i"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "codeAuditor.clearTestResults",
+          "when": "view == codeAuditorTests",
+          "group": "navigation"
+        },
+        {
+          "command": "codeAuditor.generateTests",
+          "when": "view == codeAuditorTests",
+          "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "codeAuditor.runTests",
+          "when": "view == codeAuditorTests && viewItem == testFile",
+          "group": "inline@1"
+        },
+        {
+          "command": "codeAuditor.generateTestsIncremental",
+          "when": "view == codeAuditorTests && viewItem == testFile",
+          "group": "inline@2"
+        },
+        {
+          "command": "codeAuditor.removeTestResult",
+          "when": "view == codeAuditorTests && viewItem == testFile",
+          "group": "context@1"
+        }
+      ],
+      "commandPalette": [
+        { "command": "codeAuditor.openWatchPanel" },
+        { "command": "codeAuditor.openConsole" },
+        { "command": "codeAuditor.openChat" },
+        { "command": "codeAuditor.analyzeFile" },
+        { "command": "codeAuditor.analyzeProject" },
+        { "command": "codeAuditor.startWatch" },
+        { "command": "codeAuditor.stopWatch" },
+        { "command": "codeAuditor.generateTests" },
+        { "command": "codeAuditor.openDashboard" },
+        { "command": "codeAuditor.gitStatus" },
+        { "command": "codeAuditor.gitConflicts" },
+        { "command": "codeAuditor.scanSecrets" },
+        { "command": "codeAuditor.lintCommit" },
+        { "command": "codeAuditor.testImpact" },
+        { "command": "codeAuditor.reviewKbSuggestions" },
+        { "command": "codeAuditor.restartServer" },
+        { "command": "codeAuditor.askCurrentFile" },
+        { "command": "codeAuditor.signIn" },
+        { "command": "codeAuditor.signOut" },
+        { "command": "codeAuditor.authStatus" }
+      ],
+      "editor/context": [
+        {
+          "command": "codeAuditor.analyzeFile",
+          "group": "codeAuditor@1",
+          "when": "editorLangId =~ /python|java|javascript|typescript/"
+        },
+        {
+          "command": "codeAuditor.generateTests",
+          "group": "codeAuditor@2",
+          "when": "editorLangId =~ /python|java|javascript|typescript/"
+        },
+        {
+          "command": "codeAuditor.askCurrentFile",
+          "group": "codeAuditor@3",
+          "when": "editorLangId =~ /python|java|javascript|typescript/"
+        },
+        {
+          "command": "codeAuditor.openConsole",
+          "group": "codeAuditor@4",
+          "when": "editorLangId =~ /python|java|javascript|typescript/"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "build:webview": "cd webview-ui && npm run build",
+    "dev:webview": "cd webview-ui && npm run dev",
+    "compile": "npm run build:webview && webpack",
+    "compile:extension": "webpack",
+    "watch": "webpack --watch",
+    "package": "npm run build:webview && webpack --mode production --devtool hidden-source-map",
+    "repackage": "webpack && npx --yes @vscode/vsce package --no-dependencies --allow-missing-repository -o code-auditor.vsix",
+    "reinstall": "npm run repackage && code --install-extension code-auditor.vsix --force",
+    "lint": "eslint src --ext ts"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.85.0",
+    "@types/ws": "^8.5.0",
+    "ts-loader": "^9.5.0",
+    "typescript": "^5.3.0",
+    "webpack": "^5.89.0",
+    "webpack-cli": "^5.1.0"
+  },
+  "dependencies": {
+    "ws": "^8.16.0"
+  }
+}

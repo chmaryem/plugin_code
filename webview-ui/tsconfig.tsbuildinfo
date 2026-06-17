@@ -1,0 +1,1 @@
+{"root":["./src/hooks/usehealth.ts","./src/store/backendstore.ts","./src/store/settingsstore.ts","./src/store/uistore.ts"],"errors":true,"version":"6.0.3"}

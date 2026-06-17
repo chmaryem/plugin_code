@@ -1,0 +1,274 @@
+import { create } from "zustand";
+import { streamChat, type ChatRequestBody } from "../api/chatStream";
+import { apiFetch } from "../api/client";
+import { useProjectStore } from "./projectStore";
+
+export type ChatRole = "user" | "assistant";
+
+/** A file or snippet the developer attaches to a turn for the agent to read. */
+export interface ChatAttachment {
+  name: string;
+  content: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: ChatRole;
+  content: string;
+  streaming: boolean;
+  /** Names of files attached to a user turn (shown as chips, not inlined). */
+  attachments?: { name: string }[];
+  /** Transient "thinking" label driven by SSE status/plan events. */
+  status?: string;
+  intent?: string;
+  error?: string;
+  /** Which project-state sources (git, ci, tests, security…) fed this answer. */
+  contextSources?: string[];
+}
+
+/** Max characters of file content inlined into the prompt, per attachment. */
+const ATTACHMENT_CHAR_LIMIT = 12000;
+
+interface SessionHistoryResponse {
+  session_id: string;
+  turns: { role: string; content: string }[];
+  turn_count: number;
+}
+
+export interface SessionSummary {
+  session_id: string;
+  title: string;
+  updated_at: number;
+  turn_count: number;
+}
+
+interface SessionListResponse {
+  sessions: SessionSummary[];
+}
+
+interface ChatState {
+  messages: ChatMessage[];
+  sessionId: string;
+  isStreaming: boolean;
+  error: string;
+
+  sessions: SessionSummary[];
+  sessionsLoading: boolean;
+  isHistoryOpen: boolean;
+
+  sendMessage: (text: string, attachments?: ChatAttachment[]) => Promise<void>;
+  stop: () => void;
+  clear: () => Promise<void>;
+  loadHistory: (sessionId: string) => Promise<void>;
+  listSessions: () => Promise<void>;
+  deleteSession: (sessionId: string) => Promise<void>;
+  toggleHistory: () => void;
+}
+
+let abortController: AbortController | null = null;
+
+function newId(): string {
+  return `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+/** Per-project localStorage key so the active session survives a reload/webview restart. */
+function lastSessionKey(): string {
+  const projectPath = useProjectStore.getState().projectPath || "default";
+  return `ca.chat.lastSession:${projectPath}`;
+}
+
+function persistSessionId(sessionId: string) {
+  try {
+    if (sessionId) localStorage.setItem(lastSessionKey(), sessionId);
+    else localStorage.removeItem(lastSessionKey());
+  } catch {
+    // localStorage unavailable (e.g. restricted webview) — non-fatal.
+  }
+}
+
+export const useChatStore = create<ChatState>((set, get) => ({
+  messages: [],
+  sessionId: "",
+  isStreaming: false,
+  error: "",
+  sessions: [],
+  sessionsLoading: false,
+  isHistoryOpen: false,
+
+  sendMessage: async (text, attachments = []) => {
+    const trimmed = text.trim();
+    if ((!trimmed && attachments.length === 0) || get().isStreaming) return;
+
+    const project = useProjectStore.getState();
+
+    // Inline attached files as fenced context blocks, but keep the user bubble
+    // showing only the question (attachments render as chips).
+    const contextBlock = attachments
+      .map((a) => {
+        const body = a.content.slice(0, ATTACHMENT_CHAR_LIMIT);
+        const clipped = a.content.length > ATTACHMENT_CHAR_LIMIT ? "\n… (truncated)" : "";
+        return `File: ${a.name}\n\`\`\`\n${body}${clipped}\n\`\`\``;
+      })
+      .join("\n\n");
+
+    const question = trimmed || "Review the attached file(s).";
+    const messageToSend = contextBlock
+      ? `Use the attached file context to answer.\n\n${contextBlock}\n\n---\n\n${question}`
+      : question;
+
+    const userMsg: ChatMessage = {
+      id: newId(),
+      role: "user",
+      content: question,
+      streaming: false,
+      attachments: attachments.map((a) => ({ name: a.name })),
+    };
+    const assistantMsg: ChatMessage = {
+      id: newId(),
+      role: "assistant",
+      content: "",
+      streaming: true,
+      status: "Thinking…",
+    };
+
+    set((s) => ({
+      messages: [...s.messages, userMsg, assistantMsg],
+      isStreaming: true,
+      error: "",
+    }));
+
+    const patchAssistant = (patch: Partial<ChatMessage>) =>
+      set((s) => ({
+        messages: s.messages.map((m) =>
+          m.id === assistantMsg.id ? { ...m, ...patch } : m,
+        ),
+      }));
+
+    const body: ChatRequestBody = {
+      message: messageToSend,
+      project_path: project.projectPath || ".",
+      session_id: get().sessionId,
+      target_file: project.activeFile,
+      cursor_line: project.cursorLine,
+      active_function: project.activeFunction,
+      selected_text: project.selectedText,
+    };
+
+    abortController = new AbortController();
+
+    try {
+      for await (const ev of streamChat(body, abortController.signal)) {
+        switch (ev.type) {
+          case "status":
+            patchAssistant({ status: ev.content });
+            break;
+          case "plan":
+            patchAssistant({ intent: ev.intent });
+            break;
+          case "token":
+            set((s) => ({
+              messages: s.messages.map((m) =>
+                m.id === assistantMsg.id
+                  ? { ...m, content: m.content + ev.content, status: undefined }
+                  : m,
+              ),
+            }));
+            break;
+          case "done":
+            if (ev.session_id) {
+              set({ sessionId: ev.session_id });
+              persistSessionId(ev.session_id);
+            }
+            patchAssistant({
+              streaming: false,
+              status: undefined,
+              contextSources: ev.context_sources?.length ? ev.context_sources : undefined,
+            });
+            void get().listSessions();
+            break;
+          case "error":
+            patchAssistant({ streaming: false, status: undefined, error: ev.content });
+            set({ error: ev.content });
+            break;
+        }
+      }
+    } catch (e) {
+      // AbortError is an intentional stop, not a failure.
+      const aborted = e instanceof DOMException && e.name === "AbortError";
+      if (!aborted) {
+        const msg = e instanceof Error ? e.message : "Stream failed.";
+        patchAssistant({ error: msg });
+        set({ error: msg });
+      }
+    } finally {
+      abortController = null;
+      // Ensure the bubble never stays stuck in the streaming state.
+      patchAssistant({ streaming: false, status: undefined });
+      set({ isStreaming: false });
+    }
+  },
+
+  stop: () => {
+    abortController?.abort();
+    abortController = null;
+    set({ isStreaming: false });
+  },
+
+  clear: async () => {
+    get().stop();
+    set({ messages: [], error: "", sessionId: "" });
+    persistSessionId("");
+  },
+
+  loadHistory: async (sessionId) => {
+    if (!sessionId) return;
+    try {
+      const data = await apiFetch<SessionHistoryResponse>(
+        `/api/chat/history/${encodeURIComponent(sessionId)}`,
+        { method: "GET" },
+      );
+      const messages: ChatMessage[] = data.turns.map((t) => ({
+        id: newId(),
+        role: t.role === "assistant" ? "assistant" : "user",
+        content: t.content,
+        streaming: false,
+      }));
+      set({ messages, sessionId, error: "" });
+      persistSessionId(sessionId);
+    } catch {
+      // Leave existing state untouched on failure.
+    }
+  },
+
+  listSessions: async () => {
+    const projectPath = useProjectStore.getState().projectPath || ".";
+    set({ sessionsLoading: true });
+    try {
+      const data = await apiFetch<SessionListResponse>(
+        `/api/chat/sessions?project_path=${encodeURIComponent(projectPath)}`,
+        { method: "GET" },
+      );
+      set({ sessions: data.sessions ?? [] });
+    } catch {
+      // Keep last known list on failure (e.g. transient backend hiccup).
+    } finally {
+      set({ sessionsLoading: false });
+    }
+  },
+
+  deleteSession: async (sessionId) => {
+    set((s) => ({ sessions: s.sessions.filter((sess) => sess.session_id !== sessionId) }));
+    if (get().sessionId === sessionId) {
+      get().stop();
+      set({ messages: [], sessionId: "" });
+      persistSessionId("");
+    }
+    try {
+      await apiFetch(`/api/chat/history/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+    } catch {
+      // Best-effort; local state is already updated.
+    }
+  },
+
+  toggleHistory: () => set((s) => ({ isHistoryOpen: !s.isHistoryOpen })),
+}));
