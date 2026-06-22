@@ -1,23 +1,115 @@
-import type React from "react";
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, GitBranch, Loader2, Lock, Search, X } from "lucide-react";
 import type { GithubRepoItem } from "../../api/ciApi";
 import { useCicdStore } from "../../store/cicdStore";
 
 // ── RepoPicker ─────────────────────────────────────────────────────────────────
-// Searchable combobox that lists repos from the server's GITHUB_TOKEN and
-// persists the selection to PostgreSQL so it survives logout / browser refresh.
+// Phase 1: "Connect GitHub" — starts OAuth flow, polls until token is stored.
+// Phase 2: Searchable combobox — lists user's repos and persists selection to PG.
 
 export function RepoPicker() {
-  const { repoName, githubRepos, loadingRepos, fetchGithubRepos, pickRepo } =
-    useCicdStore();
+  const {
+    repoName,
+    githubRepos,
+    loadingRepos,
+    githubConnected,
+    fetchGithubRepos,
+    pickRepo,
+    checkGithubStatus,
+    connectGithub,
+  } = useCicdStore();
 
-  const [open, setOpen]     = useState(false);
-  const [query, setQuery]   = useState("");
-  const [saving, setSaving] = useState(false);
-  const containerRef        = useRef<HTMLDivElement>(null);
+  const [open, setOpen]           = useState(false);
+  const [query, setQuery]         = useState("");
+  const [saving, setSaving]       = useState(false);
+  const [oauthPending, setOAuthPending] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const pollRef      = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollTimeout  = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Open the dropdown on first click; fetch repos if not loaded yet.
+  // Stop polling when GitHub becomes connected.
+  useEffect(() => {
+    if (githubConnected && pollRef.current) {
+      clearInterval(pollRef.current);
+      clearTimeout(pollTimeout.current!);
+      pollRef.current   = null;
+      pollTimeout.current = null;
+      setOAuthPending(false);
+    }
+  }, [githubConnected]);
+
+  // Cleanup on unmount.
+  useEffect(() => {
+    return () => {
+      if (pollRef.current)   clearInterval(pollRef.current);
+      if (pollTimeout.current) clearTimeout(pollTimeout.current);
+    };
+  }, []);
+
+  // Close on outside click — must be declared before any early return.
+  useEffect(() => {
+    function onClickOutside(e: MouseEvent) {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    }
+    if (open) document.addEventListener("mousedown", onClickOutside);
+    return () => document.removeEventListener("mousedown", onClickOutside);
+  }, [open]);
+
+  // ── Phase 1: GitHub Connect ────────────────────────────────────────────────
+
+  function handleConnectGithub() {
+    setOAuthPending(true);
+    void connectGithub(); // opens browser tab
+
+    // Poll every 2 s for up to 2 minutes.
+    pollRef.current = setInterval(() => {
+      void checkGithubStatus();
+    }, 2000);
+
+    pollTimeout.current = setTimeout(() => {
+      if (pollRef.current) {
+        clearInterval(pollRef.current);
+        pollRef.current = null;
+      }
+      setOAuthPending(false);
+    }, 120_000);
+  }
+
+  if (!githubConnected) {
+    return (
+      <div className="flex flex-1 flex-col gap-3 rounded-2xl border border-caBorder bg-caSurface px-4 py-4">
+        <div className="flex items-center gap-2">
+          <GitBranch size={15} className="shrink-0 text-slate-400" />
+          <span className="text-sm text-slate-400">
+            Connect your GitHub account to select a repository.
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={handleConnectGithub}
+          disabled={oauthPending}
+          className="flex items-center justify-center gap-2 rounded-xl bg-caPrimary px-4 py-2.5 text-sm font-semibold text-white hover:bg-caPrimary/80 disabled:opacity-50 transition-colors"
+        >
+          {oauthPending ? (
+            <Loader2 size={14} className="animate-spin" />
+          ) : (
+            <GitBranch size={14} />
+          )}
+          {oauthPending ? "Waiting for authorization…" : "Connect GitHub"}
+        </button>
+        {oauthPending && (
+          <p className="text-center text-xs text-slate-500">
+            Authorize in the browser window that just opened, then return here.
+          </p>
+        )}
+      </div>
+    );
+  }
+
+  // ── Phase 2: Repo picker ────────────────────────────────────────────────────
+
   function handleOpen() {
     setOpen(true);
     if (githubRepos.length === 0) {
@@ -25,14 +117,12 @@ export function RepoPicker() {
     }
   }
 
-  // Filter locally by the search query (server already returns ≤100 repos).
   const visible = query
     ? githubRepos.filter((r) =>
         r.full_name.toLowerCase().includes(query.toLowerCase()),
       )
     : githubRepos;
 
-  // Select a repo → persist to PG via store action.
   async function handleSelect(item: GithubRepoItem) {
     setSaving(true);
     await pickRepo(item.full_name);
@@ -41,18 +131,7 @@ export function RepoPicker() {
     setQuery("");
   }
 
-  // Close on outside click.
-  useEffect(() => {
-    function handleClickOutside(e: MouseEvent) {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    }
-    if (open) document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, [open]);
-
-  // ── Connected state ──────────────────────────────────────────────────────────
+  
   if (repoName && !open) {
     return (
       <div className="flex flex-1 items-center gap-3 rounded-2xl border border-caInfo/30 bg-caInfo/5 px-4 py-3">
@@ -70,7 +149,7 @@ export function RepoPicker() {
     );
   }
 
-  // ── Trigger button ──────────────────────────────────────────────────────────
+  // Dropdown trigger.
   return (
     <div ref={containerRef} className="relative flex-1">
       <button
@@ -89,10 +168,8 @@ export function RepoPicker() {
         )}
       </button>
 
-      {/* Dropdown */}
       {open && (
         <div className="absolute left-0 right-0 top-[calc(100%+6px)] z-50 rounded-2xl border border-caBorder bg-caSurface shadow-xl">
-          {/* Search */}
           <div className="flex items-center gap-2 border-b border-caBorder px-3 py-2">
             <Search size={14} className="shrink-0 text-slate-500" />
             <input
@@ -109,7 +186,6 @@ export function RepoPicker() {
             )}
           </div>
 
-          {/* List */}
           <div className="max-h-72 overflow-y-auto">
             {loadingRepos ? (
               <div className="flex items-center justify-center gap-2 py-8 text-sm text-slate-500">

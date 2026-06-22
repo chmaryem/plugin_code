@@ -146,20 +146,15 @@ body {
 
 #status {
   font-size: 10px;
-  font-weight: 600;
-  color: var(--primary);
-  padding: 3px 10px;
-  border-radius: 20px;
-  background: var(--primary-dim);
-  border: 1px solid rgba(124, 58, 237, 0.3);
-  transition: all 0.2s;
-  letter-spacing: 0.2px;
+  font-weight: 500;
+  color: var(--text-muted);
+  letter-spacing: 0.15px;
+  transition: color 0.2s;
+  white-space: nowrap;
 }
 
 #status.loading {
   color: var(--info);
-  background: rgba(56, 189, 248, 0.1);
-  border-color: rgba(56, 189, 248, 0.25);
 }
 
 /* ─── Messages ────────────────────────────────────────────────────────────── */
@@ -492,6 +487,24 @@ pre code {
 
 /* ─── Thinking dots ───────────────────────────────────────────────────────── */
 
+/* Live status inside the thinking bubble */
+.thinking-status {
+  font-size: 10px;
+  color: var(--text-dim);
+  margin-top: 5px;
+  opacity: 0.75;
+  font-style: italic;
+  transition: opacity 0.2s;
+}
+
+.thinking-stage {
+  font-size: 10px;
+  color: var(--primary);
+  margin-top: 2px;
+  opacity: 0.6;
+  font-variant-numeric: tabular-nums;
+}
+
 .thinking-dots {
   display: inline-flex;
   gap: 4px;
@@ -524,3 +537,654 @@ pre code {
 }
 
 #status.loading { animation: statusPulse 1.5s ease infinite; }
+
+/* ─── Header layout additions ─────────────────────────────────────────────── */
+
+.header-info {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.header-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* ─── Header icon buttons (new-chat + suggest) ────────────────────────────── */
+
+.btn-icon {
+  width: 26px;
+  height: 26px;
+  background: transparent;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  font-size: 14px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.15s;
+  font-family: inherit;
+  flex-shrink: 0;
+}
+
+.btn-icon:hover {
+  color: var(--text);
+  border-color: rgba(124, 58, 237, 0.45);
+  background: var(--primary-dim);
+}
+
+/* Suggest button active state (prompts panel open) */
+.btn-suggest.active {
+  color: var(--primary);
+  border-color: rgba(124, 58, 237, 0.5);
+  background: var(--primary-dim);
+}
+
+/* ─── Empty state ─────────────────────────────────────────────────────────── */
+
+.empty-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  flex: 1;
+  padding: 32px 20px;
+  pointer-events: none;
+  user-select: none;
+}
+
+.empty-icon {
+  font-size: 36px;
+  opacity: 0.25;
+  margin-bottom: 4px;
+  transition: opacity 0.3s;
+}
+
+/* Loading state while history is fetched from PostgreSQL */
+.empty-state.restoring .empty-icon {
+  opacity: 0.5;
+  animation: restorePulse 1.2s ease-in-out infinite;
+}
+
+.empty-state.restoring .empty-sub::after {
+  content: " Loading history…";
+  color: var(--text-muted);
+}
+
+@keyframes restorePulse {
+  0%, 100% { opacity: 0.25; transform: scale(1);    }
+  50%       { opacity: 0.55; transform: scale(1.08); }
+}
+
+.empty-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-dim);
+  letter-spacing: 0.1px;
+}
+
+.empty-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* ─── Context chips bar ───────────────────────────────────────────────────── */
+
+.context-bar {
+  display: none;          /* shown only when chips are present */
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 5px 12px 4px;
+  background: var(--bg);
+  border-top: 1px solid var(--border-light);
+}
+
+/* Base chip */
+.context-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 200px;
+  padding: 3px 6px 3px 7px;
+  font-size: 10px;
+  font-weight: 600;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface2);
+  color: var(--text-dim);
+  cursor: default;
+  transition: border-color 0.15s;
+}
+
+/* File chip */
+.file-chip {
+  border-color: rgba(124, 58, 237, 0.3);
+  color: rgba(124, 58, 237, 0.9);
+  background: rgba(124, 58, 237, 0.07);
+}
+
+/* Selection chip */
+.sel-chip {
+  border-color: rgba(56, 189, 248, 0.35);
+  color: var(--info);
+  background: rgba(56, 189, 248, 0.07);
+}
+
+/* Issues chip */
+.issues-chip {
+  border-color: rgba(245, 158, 11, 0.35);
+  color: var(--warning);
+  background: rgba(245, 158, 11, 0.07);
+}
+
+.issues-chip.critical {
+  border-color: rgba(239, 68, 68, 0.4);
+  color: var(--danger);
+  background: rgba(239, 68, 68, 0.08);
+}
+
+.chip-icon {
+  font-size: 9px;
+  opacity: 0.8;
+  flex-shrink: 0;
+}
+
+.chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 140px;
+}
+
+.chip-close {
+  background: transparent;
+  border: none;
+  color: currentColor;
+  opacity: 0.5;
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+  padding: 0 1px;
+  margin-left: 1px;
+  flex-shrink: 0;
+  transition: opacity 0.1s;
+}
+
+.chip-close:hover { opacity: 1; }
+
+/* ─── History separator ───────────────────────────────────────────────────── */
+
+.history-sep {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 4px 8px;
+  color: var(--text-muted);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+}
+
+.history-sep::before,
+.history-sep::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border-light);
+}
+
+/* ─── Code block language label ───────────────────────────────────────────── */
+
+.code-wrap {
+  margin: 10px 0 4px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.code-wrap pre {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+}
+
+.code-lang {
+  display: block;
+  padding: 4px 12px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.03);
+  border-bottom: 1px solid var(--border);
+  font-family: 'Cascadia Code', 'Fira Code', Consolas, monospace;
+}
+
+/* ─── Headings inside assistant messages ──────────────────────────────────── */
+
+.message-content h3 {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+  margin: 10px 0 4px;
+  padding-bottom: 3px;
+  border-bottom: 1px solid var(--border-light);
+}
+
+.message-content h4 {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-dim);
+  margin: 8px 0 3px;
+}
+
+/* ─── Quick chips refinement ──────────────────────────────────────────────── */
+
+.quick-chips {
+  padding: 6px 12px 8px;
+}
+
+.quick-chip {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 5px 12px;
+  color: var(--text-dim);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  cursor: pointer;
+  transition: all 0.15s;
+  font-family: inherit;
+  letter-spacing: 0.1px;
+}
+
+.quick-chip:hover {
+  color: var(--text);
+  border-color: rgba(124, 58, 237, 0.5);
+  background: var(--primary-dim);
+  transform: translateY(-1px);
+  box-shadow: 0 2px 8px var(--primary-glow);
+}
+
+/* ─── Connection badge ────────────────────────────────────────────────────── */
+
+.conn-badge {
+  font-size: 9px;
+  line-height: 1;
+  transition: color 0.3s;
+  flex-shrink: 0;
+}
+.conn-checking   { color: var(--text-muted); }
+.conn-connected  { color: var(--success); }
+.conn-offline    { color: var(--danger);  }
+.conn-generating { color: var(--primary); animation: statusPulse 1.2s ease infinite; }
+
+/* ─── Stop button ─────────────────────────────────────────────────────────── */
+
+.btn-stop {
+  width: 36px;
+  height: 36px;
+  background: rgba(239, 68, 68, 0.12);
+  color: var(--danger);
+  border: 1px solid rgba(239, 68, 68, 0.3);
+  border-radius: var(--radius-sm);
+  font-size: 14px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: all 0.15s;
+}
+.btn-stop:hover {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: rgba(239, 68, 68, 0.55);
+}
+
+/* ─── Code action: Apply button accent ───────────────────────────────────── */
+
+.code-actions .apply-btn {
+  color: var(--success);
+  border-color: rgba(34, 197, 94, 0.3);
+}
+.code-actions .apply-btn:hover {
+  background: rgba(34, 197, 94, 0.1);
+  border-color: rgba(34, 197, 94, 0.5);
+  color: var(--success);
+}
+
+/* ─── Empty state cards ───────────────────────────────────────────────────── */
+
+.empty-header {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 18px;
+}
+
+.empty-cards {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 7px;
+  width: 100%;
+  max-width: 300px;
+  pointer-events: all;
+}
+
+.empty-card {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 11px 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: all 0.15s;
+  font-family: inherit;
+  text-align: center;
+  min-height: 42px;
+}
+
+.empty-card:hover {
+  border-color: rgba(124, 58, 237, 0.45);
+  background: var(--primary-dim);
+  transform: translateY(-1px);
+  box-shadow: 0 3px 12px var(--primary-glow);
+}
+
+.ec-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-dim);
+  line-height: 1.2;
+  letter-spacing: 0.1px;
+}
+
+.empty-card:hover .ec-label {
+  color: var(--text);
+}
+
+/* ─── Context chips: language + branch ───────────────────────────────────── */
+
+.lang-chip {
+  font-size: 9px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: rgba(56, 189, 248, 0.07);
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  color: var(--info);
+  cursor: default;
+  letter-spacing: 0.3px;
+  text-transform: uppercase;
+}
+
+.branch-chip {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 3px 7px;
+  border-radius: 10px;
+  background: rgba(34, 197, 94, 0.07);
+  border: 1px solid rgba(34, 197, 94, 0.25);
+  color: var(--success);
+  cursor: default;
+}
+
+/* ─── Sessions Drawer ─────────────────────────────────────────────────────── */
+
+.drawer-backdrop {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 9;
+  background: rgba(11, 16, 32, 0.55);
+  backdrop-filter: blur(1px);
+}
+.drawer-backdrop.active { display: block; }
+
+.sessions-drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 280px;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border-left: 1px solid var(--border);
+  transform: translateX(100%);
+  transition: transform 0.22s cubic-bezier(0.4, 0, 0.2, 1);
+  box-shadow: -6px 0 30px rgba(0, 0, 0, 0.4);
+}
+
+.sessions-drawer.open {
+  transform: translateX(0);
+}
+
+.drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.drawer-title {
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--text);
+  letter-spacing: 0.1px;
+}
+
+.drawer-search-wrap {
+  padding: 8px 12px 6px;
+  flex-shrink: 0;
+}
+
+.drawer-search {
+  width: 100%;
+  padding: 6px 10px;
+  background: var(--surface2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  font-family: inherit;
+  outline: none;
+  transition: border-color 0.15s;
+}
+
+.drawer-search:focus {
+  border-color: rgba(124, 58, 237, 0.45);
+}
+.drawer-search::placeholder { color: var(--text-muted); }
+
+.sessions-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 4px 0;
+  scrollbar-width: thin;
+}
+
+.sessions-list::-webkit-scrollbar { width: 3px; }
+.sessions-list::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+
+.sessions-loading,
+.sessions-empty {
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: center;
+  padding: 24px 16px;
+}
+
+.session-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-light);
+  gap: 6px;
+  transition: background 0.1s;
+}
+
+.session-item:hover {
+  background: var(--surface2);
+}
+
+.session-item.confirming {
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.session-body {
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.session-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.session-meta {
+  font-size: 9.5px;
+  color: var(--text-muted);
+  margin-top: 2px;
+}
+
+.session-actions {
+  display: flex;
+  gap: 3px;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+
+.session-item:hover .session-actions { opacity: 1; }
+
+.session-action-btn {
+  width: 24px;
+  height: 24px;
+  background: transparent;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 11px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.12s;
+  font-family: inherit;
+}
+
+.session-action-btn:hover {
+  background: var(--surface2);
+  color: var(--text);
+  border-color: rgba(124, 58, 237, 0.4);
+}
+
+.session-delete-btn:hover {
+  background: rgba(239, 68, 68, 0.1);
+  color: var(--danger);
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+.session-confirm {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0 2px;
+  font-size: 10px;
+  color: var(--text-muted);
+  flex-wrap: wrap;
+}
+
+.session-confirm span {
+  flex: 1;
+  min-width: 100%;
+  color: var(--danger);
+  font-size: 10.5px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.conf-yes, .conf-no {
+  font-size: 10px;
+  padding: 3px 9px;
+  border-radius: 5px;
+  cursor: pointer;
+  font-family: inherit;
+  font-weight: 600;
+  transition: all 0.12s;
+}
+
+.conf-yes {
+  background: rgba(239, 68, 68, 0.12);
+  color: var(--danger);
+  border: 1px solid rgba(239, 68, 68, 0.3);
+}
+.conf-yes:hover { background: rgba(239, 68, 68, 0.22); }
+
+.conf-no {
+  background: var(--surface2);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+}
+.conf-no:hover { color: var(--text); }
+
+.session-rename-input {
+  width: 100%;
+  padding: 2px 6px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid rgba(124, 58, 237, 0.45);
+  border-radius: 4px;
+  font-size: 11.5px;
+  font-family: inherit;
+  font-weight: 600;
+  outline: none;
+}
+
+.drawer-footer {
+  padding: 8px 12px 12px;
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.btn-drawer-new {
+  width: 100%;
+  padding: 7px 12px;
+  background: var(--primary-dim);
+  color: rgba(124, 58, 237, 0.95);
+  border: 1px solid rgba(124, 58, 237, 0.3);
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  font-family: inherit;
+  transition: all 0.15s;
+}
+
+.btn-drawer-new:hover {
+  background: rgba(124, 58, 237, 0.25);
+  border-color: rgba(124, 58, 237, 0.5);
+}

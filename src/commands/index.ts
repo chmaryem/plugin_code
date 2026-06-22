@@ -20,6 +20,7 @@ import { StatusBarManager }          from "../statusBar";
 import { IssuesTreeProvider }        from "../treeView";
 import { TestsTreeProvider }         from "../testView";
 import { SmartGitTreeProvider }      from "../smartGitView";
+import { GitStateVersionTracker }    from "../watch/GitStateVersionTracker";
 import { WatchInlineManager }        from "../watch/WatchInlineManager";
 import { AuthManager }               from "../auth/AuthManager";
 import { HardeningManager }          from "../hardening/HardeningManager";
@@ -45,6 +46,7 @@ export interface RegisterCommandsOptions {
   hardeningManager?:  HardeningManager;
   hardeningView?:     HardeningTreeProvider;
   notifProvider?:     NotificationsProvider;
+  gitTracker?:        GitStateVersionTracker;
 }
 
 // ─── Entry point ──────────────────────────────────────────────────────────────
@@ -106,7 +108,7 @@ export function registerCommands(
 
   registerTestCommands(context, client, watchInlineManager);
 
-  registerGitCommands(context, client, smartGit);
+  registerGitCommands(context, client, smartGit, undefined, options.gitTracker);
 
   // Inject the setter once registerGitCommands has run.
   const setLastGitRec = (registerGitCommands as any)._setLastGitRec as

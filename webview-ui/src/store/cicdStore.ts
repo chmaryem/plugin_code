@@ -1,6 +1,8 @@
 import { create } from "zustand";
-import { ciAnalyze, cdScore, generateFiles, openPR, listGithubRepos, setActiveRepo, getActiveRepo } from "../api/ciApi";
-import type { CdScoreResponse, GeneratedFile, GithubRepoItem, ProjectDetection } from "../api/ciApi";
+import { ciDeclare, ciRunStatus, cdScore, fetchOpenPRs, generateFiles, openPR, listGithubRepos, setActiveRepo, getActiveRepo, getGithubStatus, startGithubOAuth } from "../api/ciApi";
+import type { CdScoreResponse, GeneratedFile, GithubRepoItem, OpenPrItem, ProjectDetection } from "../api/ciApi";
+
+export type { OpenPrItem };
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -31,6 +33,19 @@ export interface PipelineIssue {
   applied: boolean;
 }
 
+export interface StepSubScore {
+  label: string;
+  score: number;
+  max:   number;
+  pct:   number;
+}
+
+export interface StepDetails {
+  subScores: StepSubScore[];
+  blockers:  string[];
+  warnings:  string[];
+}
+
 export interface PipelineStep {
   id: PipelineStepId;
   label: string;
@@ -39,6 +54,7 @@ export interface PipelineStep {
   score: number;
   duration: string;
   tool: string;
+  details?: StepDetails;
 }
 
 // Re-export so consumers don't need to import from ciApi directly
@@ -68,13 +84,46 @@ export interface CiCdState {
   projectDetection: ProjectDetection | null;
   prUrl: string;
 
+  /** Repo picker state */
+  githubRepos: GithubRepoItem[];
+  loadingRepos: boolean;
+  /** true when the user has a GitHub OAuth token stored in DB */
+  githubConnected: boolean;
+
+  /** PR picker state — developer must select a PR before analyzing */
+  openPrs: OpenPrItem[];
+  loadingPrs: boolean;
+  selectedPr: OpenPrItem | null;
+
+  /** Active GitHub Actions run (set after Declare Pipeline) */
+  activeRunId:  string | null;
+  activeRunUrl: string;
+  /** true while polling the run status */
+  pollingRun:   boolean;
+
   setRepoUrl: (url: string) => void;
   setBranch: (branch: string) => void;
+  /** Fetch repos from GitHub API (optionally filtered by q) */
+  fetchGithubRepos: (q?: string) => Promise<void>;
+  /** Select a repo, persist to PG, and set repoName */
+  pickRepo: (repo: string) => Promise<void>;
+  /** On mount: restore saved repo and GitHub connection status from DB */
+  initActiveRepo: () => Promise<void>;
+  /** Poll DB to refresh GitHub connection status */
+  checkGithubStatus: () => Promise<void>;
+  /** Open GitHub OAuth URL in browser */
+  connectGithub: () => Promise<void>;
   declarePipeline: () => Promise<void>;
   analyzePipeline: () => Promise<void>;
   openPullRequest: () => Promise<void>;
   applyFix: (issueId: string) => void;
   resetPipeline: () => void;
+  /** Load open PRs for the selected repo */
+  fetchOpenPrs: () => Promise<void>;
+  /** Select a PR to analyze (also updates branch to PR head branch) */
+  pickPr: (pr: OpenPrItem | null) => void;
+  /** Poll the active GitHub Actions run once and update steps */
+  pollRunStatus: () => Promise<void>;
 }
 
 // ── Backend component weights (mirrors cd_release_scorer.py WEIGHTS) ──────────
@@ -110,21 +159,6 @@ function scoreToStatus(pct: number): PipelineStepStatus {
   return "failed";
 }
 
-/**
- * Maps a GitHub Actions job name (stage_failed field) to a UI step ID.
- * Handles both raw keys ("build-test") and display names ("Build & Tests (java/maven)").
- */
-function stageToStepId(stage: string): PipelineStepId | null {
-  if (!stage) return null;
-  const s = stage.toLowerCase();
-  if (s.includes("build") || s.includes("test") || s.includes("compile")) return "build";
-  if (s.includes("sonar") || s.includes("quality"))                        return "sonar";
-  if (s.includes("codeql") || s.includes("dep") || s.includes("trivy") ||
-      s.includes("security") || s.includes("audit"))                       return "security";
-  if (s.includes("publish") || (s.includes("docker") && !s.includes("trivy"))) return "docker";
-  if (s.includes("deploy") || s.includes("ssh") || s.includes("release")) return "deploy";
-  return null;
-}
 
 /** Maps backend verdict string to UI verdict. */
 function mapVerdict(v: string): CiCdState["verdict"] {
@@ -209,6 +243,9 @@ function buildStepsFromCdScore(
 
   const blocked = resp.verdict === "DEPLOY_BLOCKED";
 
+  const byStep = (id: PipelineStepId, arr: string[]) =>
+    arr.filter((r) => reasonToStepId(r) === id);
+
   return prevSteps.map((step): PipelineStep => {
     switch (step.id) {
       case "connect":
@@ -223,6 +260,11 @@ function buildStepsFromCdScore(
               : connect_pct >= 40
                 ? "Connected. PR approval pending or single reviewer only."
                 : "No PR approvals — direct push to main branch detected.",
+          details: {
+            subScores: [{ label: "PR Approval", score: cs.pr_approval ?? 0, max: 15, pct: connect_pct }],
+            blockers:  byStep("connect", resp.blocking_reasons),
+            warnings:  byStep("connect", resp.warnings),
+          },
         };
 
       case "generate":
@@ -232,6 +274,7 @@ function buildStepsFromCdScore(
           score:  100,
           duration: "—",
           description: "Workflow structure validated and registered.",
+          details: { subScores: [], blockers: [], warnings: [] },
         };
 
       case "build":
@@ -246,6 +289,11 @@ function buildStepsFromCdScore(
               : build_pct >= 40
                 ? "Build passed with partial check run failures."
                 : "CI build failed or no completed runs found for this repo.",
+          details: {
+            subScores: [{ label: "CI Build", score: cs.ci_build ?? 0, max: 25, pct: build_pct }],
+            blockers:  byStep("build", resp.blocking_reasons),
+            warnings:  byStep("build", resp.warnings),
+          },
         };
 
       case "sonar":
@@ -260,6 +308,14 @@ function buildStepsFromCdScore(
               : sonar_pct >= 40
                 ? "Quality gate in WARNING state — review SonarCloud issues."
                 : "Quality gate FAILED. Coverage or reliability issues blocking deploy.",
+          details: {
+            subScores: [
+              { label: "Quality Gate",  score: cs.sonar_gate    ?? 0, max: 20, pct: sonarG_pct },
+              { label: "Test Coverage", score: cs.test_coverage ?? 0, max: 10, pct: cov_pct   },
+            ],
+            blockers: byStep("sonar", resp.blocking_reasons),
+            warnings: byStep("sonar", resp.warnings),
+          },
         };
 
       case "security":
@@ -274,6 +330,11 @@ function buildStepsFromCdScore(
               : security_pct >= 40
                 ? "High severity issues found — review CodeQL or Trivy report."
                 : "Critical security vulnerabilities detected. Deploy is blocked.",
+          details: {
+            subScores: [{ label: "Security Scans", score: cs.security_scans ?? 0, max: 20, pct: security_pct }],
+            blockers:  byStep("security", resp.blocking_reasons),
+            warnings:  byStep("security", resp.warnings),
+          },
         };
 
       case "docker":
@@ -285,6 +346,7 @@ function buildStepsFromCdScore(
           description: blocked
             ? "Docker publish blocked until all critical issues are resolved."
             : "Image ready to build and publish to container registry.",
+          details: { subScores: [], blockers: [], warnings: [] },
         };
 
       case "deploy":
@@ -299,6 +361,14 @@ function buildStepsFromCdScore(
               : deploy_pct >= 40
                 ? "Medium risk — large changeset or migration files present."
                 : "High risk: DB migrations or k8s/infra changes require manual review.",
+          details: {
+            subScores: [
+              { label: "Changed Files",  score: cs.changed_files  ?? 0, max: 5, pct: chg_pct },
+              { label: "Migration Risk", score: cs.migration_risk ?? 0, max: 5, pct: mig_pct },
+            ],
+            blockers: byStep("deploy", resp.blocking_reasons),
+            warnings: byStep("deploy", resp.warnings),
+          },
         };
 
       default:
@@ -367,6 +437,15 @@ export const useCicdStore = create<CiCdState>((set, get) => ({
   generatedFiles:   [],
   projectDetection: null,
   prUrl:            "",
+  githubRepos:      [],
+  loadingRepos:     false,
+  githubConnected:  false,
+  openPrs:          [],
+  loadingPrs:       false,
+  selectedPr:       null,
+  activeRunId:      null,
+  activeRunUrl:     "",
+  pollingRun:       false,
 
   // ── Setters ───────────────────────────────────────────────────────────────
 
@@ -380,6 +459,58 @@ export const useCicdStore = create<CiCdState>((set, get) => ({
 
   setBranch: (branch) => set({ branch }),
 
+  // ── Repo picker ───────────────────────────────────────────────────────────
+
+  fetchGithubRepos: async (q = "") => {
+    set({ loadingRepos: true });
+    try {
+      const repos = await listGithubRepos(q);
+      set({ githubRepos: repos, loadingRepos: false });
+    } catch {
+      set({ loadingRepos: false });
+    }
+  },
+
+  pickRepo: async (repo) => {
+    await setActiveRepo(repo);
+    set({ repoName: repo, repoUrl: repo, lastActionMessage: "", apiError: "" });
+  },
+
+  initActiveRepo: async () => {
+    try {
+      const [statusResult, repoResult] = await Promise.all([
+        getGithubStatus(),
+        getActiveRepo(),
+      ]);
+      const update: Partial<CiCdState> = { githubConnected: statusResult.connected };
+      if (repoResult.repo) {
+        update.repoName = repoResult.repo;
+        update.repoUrl  = repoResult.repo;
+      }
+      set(update);
+    } catch {
+      // no-op: backend not available or not authenticated yet
+    }
+  },
+
+  checkGithubStatus: async () => {
+    try {
+      const { connected } = await getGithubStatus();
+      set({ githubConnected: connected });
+    } catch {
+      // no-op
+    }
+  },
+
+  connectGithub: async () => {
+    try {
+      const { url } = await startGithubOAuth();
+      window.open(url, "_blank", "noopener,noreferrer");
+    } catch (err) {
+      set({ apiError: err instanceof Error ? err.message : "Failed to start GitHub OAuth." });
+    }
+  },
+
   // ── Declare Pipeline → POST /api/ci/analyze ───────────────────────────────
   //
   // Triggers CIGraph (9 nodes):
@@ -390,128 +521,77 @@ export const useCicdStore = create<CiCdState>((set, get) => ({
   // Updates: connect ✓, generate ✓, marks stage_failed step as failed.
 
   declarePipeline: async () => {
-    const { repoUrl, branch, connecting, analyzing } = get();
+    const { repoName, branch, connecting, analyzing, selectedPr } = get();
 
     if (connecting || analyzing) return;
 
-    const repo = extractRepoName(repoUrl);
+    const repo = repoName;
     if (!repo) {
-      set({
-        lastActionMessage:
-          "Please enter a valid GitHub repository URL (https://github.com/owner/repo).",
-      });
+      set({ lastActionMessage: "Please select a GitHub repository before declaring the pipeline." });
+      return;
+    }
+    if (!selectedPr) {
+      set({ lastActionMessage: "Select a pull request first." });
       return;
     }
 
     set({
-      repoName:          repo,
       connecting:        true,
       apiError:          "",
-      lastActionMessage: "",
+      lastActionMessage: "Pushing CI/CD files and triggering pipeline…",
+      activeRunId:       null,
+      activeRunUrl:      "",
       steps: initialSteps.map((s) =>
-        s.id === "connect"
+        s.id === "connect" || s.id === "generate"
           ? { ...s, status: "running" }
           : { ...s, status: "idle" },
       ),
     });
 
     try {
-      const resp    = await ciAnalyze({ repo, branch: branch || undefined });
-      const elapsed = resp.elapsed_seconds;
-      const failed  = stageToStepId(resp.stage_failed);
+      const resp = await ciDeclare({
+        repo,
+        pr_number: selectedPr.number,
+        branch:    selectedPr.branch || branch,
+        sha:       selectedPr.sha,
+      });
 
-      let msg: string;
-      switch (resp.outcome) {
-        case "success":
-          msg = `CI pipeline passed for ${repo}. All checks green (${elapsed.toFixed(1)}s).`;
-          break;
-        case "failure":
-          msg = resp.root_cause
-            ? resp.root_cause.slice(0, 280)
-            : `CI failure on stage "${resp.stage_failed}" for ${repo}.`;
-          break;
-        case "cancelled":
-          msg = `CI pipeline was cancelled for ${repo}.`;
-          break;
-        case "retrying":
-          msg = `Flaky test detected on ${repo} — auto-retry has been triggered.`;
-          break;
-        default:
-          msg = `CI analysis complete for ${repo} — outcome: ${resp.outcome || "unknown"} (${elapsed.toFixed(1)}s).`;
-      }
+      const elapsed   = resp.elapsed_seconds;
+      const pushed    = resp.files_pushed;
+      const replaced  = resp.replaced;
+      const runId     = resp.run_id ?? null;
+      const runUrl    = resp.run_url ?? "";
 
-      // ── Generate ci.yml only (stage "generate") ───────────────────────────
-      // Dockerfile and docker-compose are generated later in analyzePipeline()
-      // when the Docker step runs — matching the actual pipeline job timing.
-      set({ generatingFiles: true });
-      generateFiles({ repo, branch: branch || "main" })
-        .then((genResp) => {
-          const ciYmlOnly = genResp.files.filter((f) => f.stage === "generate");
-          set({
-            generatingFiles:  false,
-            generatedFiles:   ciYmlOnly,
-            projectDetection: genResp.project,
-          });
-        })
-        .catch(() => set({ generatingFiles: false }));
+      const connectDesc = resp.coherence_ok
+        ? `Connected to ${repo}. CI/CD files ${pushed.length ? "pushed" : "already up to date"}.`
+        : `Connected. Replaced ${replaced.join(", ")} (coherence issues detected).`;
 
-      const generateDesc = (): string => {
-        const det = get().projectDetection;
-        if (det && det.language !== "unknown") {
-          return `ci.yml generated for ${det.language}/${det.build_system}. Ready for GitHub Actions.`;
-        }
-        return "Workflow structure validated and registered.";
-      };
+      const generateDesc = pushed.length
+        ? `${pushed.join(", ")} pushed to branch ${selectedPr.branch}.`
+        : "All CI/CD files already up to date on branch.";
 
       set({
         pipelineDeclared:  true,
         connecting:        false,
-        lastActionMessage: msg,
+        activeRunId:       runId,
+        activeRunUrl:      runUrl,
+        lastActionMessage: runId
+          ? `Pipeline triggered (run #${runId}). Monitoring in real time…`
+          : `Files ready. ${generateDesc}`,
         steps: initialSteps.map((s) => {
-          if (s.id === "connect") {
-            return {
-              ...s,
-              status:      "success",
-              score:        100,
-              duration:    `${elapsed.toFixed(1)}s`,
-              description: `Connected to ${repo}. CIGraph analysis complete.`,
-            };
-          }
-          if (s.id === "generate") {
-            return {
-              ...s,
-              status:      "success",
-              score:        100,
-              duration:    "—",
-              description: generateDesc(),
-            };
-          }
-          if (failed && s.id === failed) {
-            return {
-              ...s,
-              status:      "failed",
-              description: (resp.root_cause ?? resp.stage_failed).slice(0, 120),
-            };
-          }
+          if (s.id === "connect") return { ...s, status: "success", score: 100, duration: `${elapsed.toFixed(1)}s`, description: connectDesc };
+          if (s.id === "generate") return { ...s, status: runId ? "running" : "success", score: runId ? 0 : 100, description: generateDesc };
+          if (runId) return { ...s, status: "running" };
           return s;
         }),
       });
     } catch (err: unknown) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : "Unexpected error contacting /api/ci/analyze.";
+      const msg = err instanceof Error ? err.message : "Unexpected error contacting /api/ci/declare.";
       set({
         connecting: false,
         apiError:   msg,
         steps: initialSteps.map((s) =>
-          s.id === "connect"
-            ? {
-                ...s,
-                status:      "failed",
-                description: "Connection failed — check backend status and GITHUB_TOKEN.",
-              }
-            : s,
+          s.id === "connect" ? { ...s, status: "failed", description: "Declaration failed — check GitHub connection." } : s,
         ),
       });
     }
@@ -550,7 +630,13 @@ export const useCicdStore = create<CiCdState>((set, get) => ({
     });
 
     try {
-      const resp    = await cdScore({ repo: repoName });
+      const { selectedPr } = get();
+      const resp    = await cdScore({
+        repo:      repoName,
+        pr_number: selectedPr?.number,
+        sha:       selectedPr?.sha,
+        branch:    selectedPr?.branch,
+      });
       const verdict = mapVerdict(resp.verdict);
       const issues  = buildIssues(resp);
       const steps   = buildStepsFromCdScore(get().steps, resp);
@@ -671,10 +757,17 @@ export const useCicdStore = create<CiCdState>((set, get) => ({
   // ── Reset ─────────────────────────────────────────────────────────────────
 
   resetPipeline: () =>
-    set({
-      repoUrl:           "",
-      repoName:          "",
+    set((s) => ({
+      // Keep the selected repo and the fetched repo list — the user stays
+      // connected to the same repository when resetting the pipeline state.
+      repoUrl:           s.repoUrl,
+      repoName:          s.repoName,
+      githubRepos:       s.githubRepos,
+      loadingRepos:      false,
       branch:            "main",
+      openPrs:           s.openPrs,
+      loadingPrs:        false,
+      selectedPr:        null,
       pipelineDeclared:  false,
       connecting:        false,
       analyzing:         false,
@@ -689,5 +782,88 @@ export const useCicdStore = create<CiCdState>((set, get) => ({
       generatedFiles:    [],
       projectDetection:  null,
       prUrl:             "",
+    })),
+
+  // ── PR Picker ─────────────────────────────────────────────────────────────
+
+  fetchOpenPrs: async () => {
+    const { repoName } = get();
+    if (!repoName) return;
+    set({ loadingPrs: true });
+    try {
+      const prs = await fetchOpenPRs(repoName);
+      set({ openPrs: prs, loadingPrs: false });
+    } catch {
+      set({ loadingPrs: false });
+    }
+  },
+
+  pickPr: (pr) =>
+    set({
+      selectedPr: pr,
+      branch:     pr?.branch ?? get().branch,
     }),
+
+  // ── Poll GitHub Actions run status ────────────────────────────────────────
+
+  pollRunStatus: async () => {
+    const { repoName, activeRunId, pollingRun } = get();
+    if (!activeRunId || pollingRun) return;
+
+    set({ pollingRun: true });
+    try {
+      const status = await ciRunStatus(repoName, activeRunId);
+
+      // Map jobs → step statuses
+      const jobsByStep: Record<string, { status: string; conclusion: string | null }> = {};
+      for (const job of status.jobs) {
+        // Keep worst state per step (in_progress > queued > completed)
+        const prev = jobsByStep[job.step_id];
+        if (!prev || job.status === "in_progress" || (job.status === "completed" && prev.status !== "in_progress")) {
+          jobsByStep[job.step_id] = { status: job.status, conclusion: job.conclusion };
+        }
+      }
+
+      const toStepStatus = (s: string, c: string | null): PipelineStepStatus => {
+        if (s === "queued")      return "idle";
+        if (s === "in_progress") return "running";
+        if (c === "success")     return "success";
+        if (c === "failure")     return "failed";
+        if (c === "skipped")     return "idle";
+        return "idle";
+      };
+
+      const runFinished = status.status === "completed";
+
+      set((state) => ({
+        pollingRun:   false,
+        activeRunId:  runFinished ? null : activeRunId,
+        steps: state.steps.map((step) => {
+          if (step.id === "connect" || step.id === "generate") return step;
+          const job = jobsByStep[step.id];
+          if (!job) return step;
+          return {
+            ...step,
+            status:      toStepStatus(job.status, job.conclusion),
+            score:       job.conclusion === "success" ? 100 : job.conclusion === "failure" ? 0 : step.score,
+            description: job.conclusion === "success"
+              ? `${step.label} passed.`
+              : job.conclusion === "failure"
+                ? `${step.label} failed — check GitHub Actions logs.`
+                : job.status === "in_progress"
+                  ? `${step.label} running…`
+                  : step.description,
+          };
+        }),
+        lastActionMessage: runFinished
+          ? status.conclusion === "success"
+            ? "Pipeline completed successfully. Click Analyze for the full CD readiness score."
+            : `Pipeline ${status.conclusion ?? "completed"}. Check failed steps above.`
+          : get().lastActionMessage,
+        pipelineDeclared: runFinished ? true : state.pipelineDeclared,
+      }));
+    } catch {
+      set({ pollingRun: false });
+    }
+  },
 }));

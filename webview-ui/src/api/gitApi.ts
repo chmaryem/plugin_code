@@ -2,6 +2,27 @@ import { apiFetch } from "./client";
 import { useSettingsStore } from "../store/settingsStore";
 import { useAuthStore } from "../store/authStore";
 
+export interface GitStatusResponse {
+  connected: boolean;
+  owner: string;
+  repo: string;
+  full_name: string;
+}
+
+export async function fetchGitStatus(): Promise<GitStatusResponse> {
+  return apiFetch<GitStatusResponse>("/api/git/status");
+}
+
+// ── GitHub OAuth + repo selection (same backend endpoints as CI/CD) ───────────
+export {
+  startGithubOAuth as startGitHubOAuth,
+  getGithubStatus as getGitHubStatus,
+  listGithubRepos as listGitHubRepos,
+  setActiveRepo   as saveActiveRepo,
+  getActiveRepo,
+  type GithubRepoItem,
+} from "./ciApi";
+
 export interface ReviewFinding {
   file:         string;
   line:         number | null;

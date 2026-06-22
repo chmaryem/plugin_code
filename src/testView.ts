@@ -47,6 +47,7 @@ export interface TestFileState {
   incremental:      boolean;
   gapRecommendation?: string;
   relatedTestFiles?:  string[];
+  rawCode?:         string;
   updatedAt:        number;
 }
 
@@ -77,7 +78,7 @@ function fileIcon(state: TestFileState): vscode.ThemeIcon {
 
 function fileDescription(state: TestFileState): string {
   if (state.status === "generating") return "generating…";
-  if (state.status === "gap")        return "no test file";
+  if (state.status === "gap")        return state.totalCount > 0 ? "tests may be stale" : "no test file";
   if (state.status === "error")      return "generation failed";
 
   const { passCount, failCount, totalCount, runSuccess } = state;
@@ -294,6 +295,28 @@ class TestLoadingNode extends vscode.TreeItem {
   }
 }
 
+// ─── Node: TestWelcomeNode ────────────────────────────────────────────────────
+
+class TestWelcomeNode extends vscode.TreeItem {
+  constructor(opts: {
+    label:    string;
+    detail?:  string;
+    icon:     string;
+    color?:   string;
+    command?: vscode.Command;
+    context?: string;
+  }) {
+    super(opts.label, vscode.TreeItemCollapsibleState.None);
+    this.iconPath     = new vscode.ThemeIcon(
+      opts.icon,
+      opts.color ? new vscode.ThemeColor(opts.color) : undefined,
+    );
+    this.description  = opts.detail ?? "";
+    if (opts.command) this.command = opts.command;
+    this.contextValue = opts.context ?? "testWelcome";
+  }
+}
+
 // ─── Provider ────────────────────────────────────────────────────────────────
 
 export class TestsTreeProvider implements vscode.TreeDataProvider<TestTreeNode>, vscode.Disposable {
@@ -304,7 +327,26 @@ export class TestsTreeProvider implements vscode.TreeDataProvider<TestTreeNode>,
   /** filePath → state for every tracked source file */
   private readonly _files = new Map<string, TestFileState>();
 
+  /** Active editor context shown in the empty-state welcome nodes. */
+  private _activeFile?: { name: string; language: string; filePath: string };
+
   // ── Public API ─────────────────────────────────────────────────────────────
+
+  /**
+   * Called from extension.ts on onDidChangeActiveTextEditor.
+   * Updates the context shown in the empty-state welcome row.
+   */
+  setActiveFile(filePath: string | undefined, language: string | undefined): void {
+    if (!filePath || !language || language === "plaintext") {
+      this._activeFile = undefined;
+    } else {
+      const name = filePath.split(/[/\\]/).pop() ?? filePath;
+      this._activeFile = { name, language, filePath };
+    }
+    if (this._files.size === 0) {
+      this._onDidChangeTreeData.fire(undefined);
+    }
+  }
 
   /** Mark a file as "generating" — shows spinner immediately while LLM runs. */
   markGenerating(filePath: string, language: string): void {
@@ -377,6 +419,7 @@ export class TestsTreeProvider implements vscode.TreeDataProvider<TestTreeNode>,
       cached:          result.cached,
       ragDocsUsed:     result.rag_docs_used,
       incremental:     result.incremental,
+      rawCode:         result.test_code || undefined,
       updatedAt:       Date.now(),
     });
     this._onDidChangeTreeData.fire(undefined);
@@ -395,8 +438,12 @@ export class TestsTreeProvider implements vscode.TreeDataProvider<TestTreeNode>,
     if (isTestFilePath(filePath)) return;
 
     const existing = this._files.get(filePath);
-    if (existing?.status === "run_pass" || existing?.status === "run_fail") {
-      return; // Don't overwrite a known run result with a stale gap signal
+    if (
+      existing?.status === "run_pass" ||
+      existing?.status === "run_fail" ||
+      existing?.status === "generated"
+    ) {
+      return; // Don't overwrite a generation result or run result with a stale Watch gap signal
     }
     this._files.set(filePath, {
       ...(existing ?? {
@@ -418,6 +465,84 @@ export class TestsTreeProvider implements vscode.TreeDataProvider<TestTreeNode>,
       updatedAt:         Date.now(),
     });
     this._onDidChangeTreeData.fire(undefined);
+  }
+
+  /**
+   * Called at startup for files already open in the editor that have a test
+   * file on disk from a prior session. Adds them to the panel in "generated"
+   * state so the developer doesn't need to regenerate.
+   */
+  markExistingTestFile(
+    filePath: string,
+    language: string,
+    testFilePath: string,
+    testCode: string,
+  ): void {
+    if (this._files.has(filePath)) return; // already tracked
+    const functions = parseTestFunctions(testCode);
+    const fnResults = functions.map(name => ({ name, status: "pending" as const }));
+    this._files.set(filePath, {
+      filePath,
+      language,
+      testFilePath,
+      status:      "generated",
+      functions:   fnResults,
+      totalCount:  functions.length,
+      passCount:   0,
+      failCount:   0,
+      runSuccess:  null,
+      validated:   false,
+      cached:      false,
+      ragDocsUsed: 0,
+      incremental: false,
+      rawCode:     testCode,
+      updatedAt:   Date.now(),
+    });
+    this._onDidChangeTreeData.fire(undefined);
+  }
+
+  /**
+   * Called when Watch re-analyses a file that has been modified on disk.
+   * If the file has generated tests, marks them as potentially stale (gap)
+   * so the developer knows to re-run or add missing tests.
+   */
+  markSourceChanged(filePath: string): void {
+    const existing = this._files.get(filePath);
+    if (!existing || existing.status !== "generated") return;
+    this._files.set(filePath, {
+      ...existing,
+      status:            "gap",
+      gapRecommendation: `Source changed — tests may be stale · ${existing.totalCount} test${existing.totalCount !== 1 ? "s" : ""} previously generated`,
+      updatedAt:         Date.now(),
+    });
+    this._onDidChangeTreeData.fire(undefined);
+  }
+
+  /**
+   * Called when a test file is deleted from disk (FileSystemWatcher).
+   * Finds the source file that was tracking this test path and downgrades
+   * its state to "gap" so the developer knows tests are gone.
+   */
+  onTestFileDeleted(deletedTestPath: string): void {
+    for (const [srcPath, state] of this._files) {
+      if (state.testFilePath === deletedTestPath) {
+        this._files.set(srcPath, {
+          ...state,
+          status:            "gap",
+          testFilePath:      undefined,
+          rawCode:           undefined,
+          functions:         [],
+          totalCount:        0,
+          passCount:         0,
+          failCount:         0,
+          runSuccess:        null,
+          gapRecommendation: `test_${deletedTestPath.split(/[/\\]/).pop()} was deleted — regenerate tests`,
+          updatedAt:         Date.now(),
+        });
+        this._onDidChangeTreeData.fire(undefined);
+        return;
+      }
+    }
   }
 
   /** Remove a single file from the panel (right-click → Remove). */
@@ -450,7 +575,7 @@ export class TestsTreeProvider implements vscode.TreeDataProvider<TestTreeNode>,
   getChildren(element?: TestTreeNode): TestTreeNode[] {
     // ── Root: list of tracked files ───────────────────────────────────────
     if (!element) {
-      if (this._files.size === 0) return [];
+      if (this._files.size === 0) return this._buildWelcome();
 
       const PRIORITY: Record<string, number> = {
         run_fail:   0,
@@ -479,6 +604,72 @@ export class TestsTreeProvider implements vscode.TreeDataProvider<TestTreeNode>,
     return [];
   }
 
+  private _buildWelcome(): TestTreeNode[] {
+    const nodes: TestTreeNode[] = [];
+
+    if (this._activeFile) {
+      // Contexte du fichier actif — montre le fichier ouvert et propose l'action
+      const langLabel: Record<string, string> = {
+        python: "Python", java: "Java", javascript: "JavaScript",
+        typescript: "TypeScript", javascriptreact: "JavaScript (React)",
+        typescriptreact: "TypeScript (React)",
+      };
+      const langName = langLabel[this._activeFile.language] ?? this._activeFile.language;
+
+      nodes.push(new TestWelcomeNode({
+        label:   this._activeFile.name,
+        detail:  langName,
+        icon:    "file-code",
+        color:   "charts.blue",
+        context: "testWelcomeFile",
+      }));
+      nodes.push(new TestWelcomeNode({
+        label:   "Generate tests",
+        detail:  "for current file",
+        icon:    "beaker",
+        color:   "charts.blue",
+        command: {
+          command:   "codeAuditor.generateTests",
+          title:     "Generate Tests",
+          arguments: [this._activeFile.filePath],
+        },
+        context: "testWelcomeGenerate",
+      }));
+      nodes.push(new TestWelcomeNode({
+        label:   "Add missing tests",
+        detail:  "incremental — keeps existing",
+        icon:    "diff-added",
+        command: {
+          command:   "codeAuditor.generateTestsIncremental",
+          title:     "Add Missing Tests",
+          arguments: [this._activeFile.filePath],
+        },
+        context: "testWelcomeIncremental",
+      }));
+    } else {
+      // Aucun fichier supporté ouvert — message d'accueil générique
+      nodes.push(new TestWelcomeNode({
+        label:   "Open a Python, Java, JS or TS file",
+        detail:  "then generate tests from here",
+        icon:    "beaker",
+        color:   "editorHint.foreground",
+        context: "testWelcomeHint",
+      }));
+      nodes.push(new TestWelcomeNode({
+        label:   "Generate tests for current file",
+        icon:    "add",
+        color:   "charts.blue",
+        command: {
+          command: "codeAuditor.generateTests",
+          title:   "Generate Tests",
+        },
+        context: "testWelcomeGenerate",
+      }));
+    }
+
+    return nodes;
+  }
+
   private _buildFileChildren(state: TestFileState): TestTreeNode[] {
     const children: TestTreeNode[] = [];
 
@@ -488,8 +679,8 @@ export class TestsTreeProvider implements vscode.TreeDataProvider<TestTreeNode>,
       return children;
     }
 
-    // ── Gap-only state (no tests found by watch) ──────────────────────────
-    if (state.status === "gap" && state.totalCount === 0) {
+    // ── Gap state (no tests at all, or source changed after generation) ──────
+    if (state.status === "gap") {
       if (state.gapRecommendation) {
         children.push(new TestGapNode(state.gapRecommendation));
       }
@@ -509,19 +700,61 @@ export class TestsTreeProvider implements vscode.TreeDataProvider<TestTreeNode>,
           }));
         }
       }
-      children.push(new TestActionNode({
-        label:   "Generate tests for this file",
-        icon:    "add",
-        iconColor: "charts.blue",
-        description: "no tests found by Watch",
-        tooltip:   "Click to generate tests with the AI pipeline",
-        command: {
-          command:   "codeAuditor.generateTests",
-          title:     "Generate Tests",
-          arguments: [],
-        },
-        context: "testActionGenerate",
-      }));
+      // When tests were previously generated, offer incremental update first.
+      if (state.totalCount > 0) {
+        if (state.testFilePath) {
+          children.push(new TestActionNode({
+            label:   "Open test file",
+            icon:    "go-to-file",
+            description: state.testFilePath.split(/[/\\]/).pop(),
+            tooltip:   state.testFilePath,
+            command: {
+              command:   "vscode.open",
+              title:     "Open test file",
+              arguments: [vscode.Uri.file(state.testFilePath)],
+            },
+            context: "testActionOpen",
+          }));
+        }
+        children.push(new TestActionNode({
+          label:   "Add missing tests",
+          icon:    "diff-added",
+          iconColor: "charts.blue",
+          description: "incremental — keep existing",
+          tooltip:   "Add tests for any new functions without overwriting existing tests",
+          command: {
+            command:   "codeAuditor.generateTestsIncremental",
+            title:     "Add Missing Tests",
+            arguments: [state.filePath],
+          },
+          context: "testActionIncremental",
+        }));
+        children.push(new TestActionNode({
+          label:   "Regenerate from scratch",
+          icon:    "refresh",
+          tooltip: "Discard existing tests and generate a full new suite",
+          command: {
+            command:   "codeAuditor.generateTests",
+            title:     "Regenerate Tests",
+            arguments: [state.filePath],
+          },
+          context: "testActionGenerate",
+        }));
+      } else {
+        children.push(new TestActionNode({
+          label:   "Generate tests for this file",
+          icon:    "add",
+          iconColor: "charts.blue",
+          description: "coverage gap detected",
+          tooltip:   "Click to generate tests with the AI pipeline",
+          command: {
+            command:   "codeAuditor.generateTests",
+            title:     "Generate Tests",
+            arguments: [state.filePath],
+          },
+          context: "testActionGenerate",
+        }));
+      }
       return children;
     }
 
@@ -666,21 +899,26 @@ function isTestFilePath(filePath: string): boolean {
 }
 
 /**
- * Extract test function names from generated Python/JS test code.
+ * Extract test function names from generated Python/JS/TS/Java test code.
  * Handles sync and async functions, any indentation level.
  */
 export function parseTestFunctions(code: string): string[] {
   // Python: def test_xxx( or async def test_xxx(
-  const pyRe = /^\s*(?:async\s+)?def\s+(test_\w+)\s*\(/gm;
-  // JS/TS:  it("name" or test("name" or it(`name`
-  const jsRe = /(?:^|\s)(?:it|test)\s*\(\s*['"`]([^'"`\n]+)['"`]/gm;
+  const pyRe   = /^\s*(?:async\s+)?def\s+(test_\w+)\s*\(/gm;
+  // JS/TS:  it("name") or test("name") or it(`name`)
+  const jsRe   = /(?:^|\s)(?:it|test)\s*\(\s*['"`]([^'"`\n]+)['"`]/gm;
+  // Java: @Test annotation followed by public/protected/void methodName(
+  const javaRe = /(?:@Test[^\n]*\n\s*)(?:public\s+|protected\s+|private\s+)?(?:static\s+)?(?:\w+\s+)(\w+)\s*\(/gm;
 
   const names: string[] = [];
   let m: RegExpExecArray | null;
 
   while ((m = pyRe.exec(code)) !== null) names.push(m[1]);
 
-  // Only fall back to JS patterns when no Python functions found
+  if (names.length === 0) {
+    while ((m = javaRe.exec(code)) !== null) names.push(m[1]);
+  }
+
   if (names.length === 0) {
     while ((m = jsRe.exec(code)) !== null) {
       const label = m[1].replace(/\s+/g, "_").slice(0, 60);

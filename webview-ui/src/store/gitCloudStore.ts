@@ -1,6 +1,5 @@
 import { create } from "zustand";
-import { useCicdStore } from "./cicdStore";
-import type { PrListItem, GitApiResponse, ReviewFinding, ConflictResolveMethod, ConflictResolveEvent } from "../api/gitApi";
+import type { PrListItem, GitApiResponse, ReviewFinding, ConflictResolveMethod, ConflictResolveEvent, GithubRepoItem } from "../api/gitApi";
 import {
   listOpenPrs,
   fetchPrDetail,
@@ -10,6 +9,11 @@ import {
   fetchCrossConflicts,
   applyPrSuggestion,
   streamResolveConflicts,
+  fetchGitStatus,
+  startGitHubOAuth,
+  getGitHubStatus,
+  listGitHubRepos,
+  saveActiveRepo,
 } from "../api/gitApi";
 
 export type PrTab = "readiness" | "review" | "description" | "resolve";
@@ -65,6 +69,8 @@ export interface GitCloudState {
   repo: string;
   baseBranch: string;
   githubConnected: boolean;
+  githubRepos: GithubRepoItem[];
+  loadingRepos: boolean;
   prs: PrListItem[];
   loadingPrs: boolean;
   prsError: string | null;
@@ -80,7 +86,11 @@ export interface GitCloudState {
   // Tabs must wait for this before trusting mergeable / changed_files / commits.
   detailLoaded: Record<number, boolean>;
 
-  syncFromCicd: () => void;
+  initGitContext: () => Promise<void>;
+  connectGithub: () => Promise<void>;
+  checkGithubStatus: () => Promise<void>;
+  fetchGithubRepos: (q?: string) => Promise<void>;
+  pickRepo: (fullName: string) => Promise<void>;
   setRepo: (owner: string, repo: string) => void;
   setBaseBranch: (branch: string) => void;
   fetchPrs: () => Promise<void>;
@@ -128,6 +138,8 @@ export const useGitCloudStore = create<GitCloudState>((set, get) => ({
   repo: "",
   baseBranch: "main",
   githubConnected: false,
+  githubRepos: [],
+  loadingRepos: false,
   prs: [],
   loadingPrs: false,
   prsError: null,
@@ -141,11 +153,49 @@ export const useGitCloudStore = create<GitCloudState>((set, get) => ({
   resolveSession: {},
   detailLoaded: {},
 
-  syncFromCicd() {
-    const [owner, repo] = parseOwnerRepo(useCicdStore.getState().repoUrl);
-    if (owner && repo) {
-      set({ owner, repo, githubConnected: false, prsError: null, prs: [] });
+  async initGitContext() {
+    try {
+      const [statusRes, repoRes] = await Promise.all([
+        getGitHubStatus(),
+        fetchGitStatus(),
+      ]);
+      set({ githubConnected: statusRes.connected });
+      if (repoRes.owner && repoRes.repo) {
+        set({ owner: repoRes.owner, repo: repoRes.repo });
+        await get().fetchPrs();
+      }
+    } catch { /* backend not available or unauthenticated */ }
+  },
+
+  async connectGithub() {
+    try {
+      const { url } = await startGitHubOAuth();
+      window.open(url, "_blank", "noopener,noreferrer");
+    } catch { /* no-op */ }
+  },
+
+  async checkGithubStatus() {
+    try {
+      const { connected } = await getGitHubStatus();
+      set({ githubConnected: connected });
+    } catch { /* no-op */ }
+  },
+
+  async fetchGithubRepos(q = "") {
+    set({ loadingRepos: true });
+    try {
+      const repos = await listGitHubRepos(q);
+      set({ githubRepos: repos, loadingRepos: false });
+    } catch {
+      set({ loadingRepos: false });
     }
+  },
+
+  async pickRepo(fullName: string) {
+    await saveActiveRepo(fullName);
+    const [owner, repo] = fullName.split("/", 2);
+    set({ owner, repo, prs: [], reports: {}, prsError: null });
+    await get().fetchPrs();
   },
 
   setRepo(owner, repo) {

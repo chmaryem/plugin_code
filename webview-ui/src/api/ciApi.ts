@@ -14,6 +14,7 @@ export interface CdScoreRequest {
   repo: string;
   sha?: string;
   pr_number?: number;
+  branch?: string;
   project_key?: string;
   environment?: string;
   run_id?: string;
@@ -94,7 +95,50 @@ export interface OpenPRResponse {
   elapsed_seconds: number;
 }
 
+// ── Declare Pipeline types ────────────────────────────────────────────────────
+
+export interface CiDeclareRequest {
+  repo:       string;
+  pr_number?: number;
+  branch?:    string;
+  sha?:       string;
+}
+
+export interface CiDeclareResponse {
+  files_pushed:    string[];
+  run_id:          string | null;
+  run_url:         string;
+  coherence_ok:    boolean;
+  coherence_notes: string[];
+  replaced:        string[];
+  elapsed_seconds: number;
+}
+
+export interface CiJobStatus {
+  name:       string;
+  status:     string;       // queued | in_progress | completed
+  conclusion: string | null;
+  step_id:    string;       // PipelineStepId
+}
+
+export interface CiRunStatusResponse {
+  run_id:     string;
+  status:     string;
+  conclusion: string | null;
+  jobs:       CiJobStatus[];
+  run_url:    string;
+}
+
 // ── GitHub repo picker types ──────────────────────────────────────────────────
+
+export interface OpenPrItem {
+  number:     number;
+  title:      string;
+  branch:     string;
+  author:     string;
+  updated_at: string;
+  sha:        string;
+}
 
 export interface GithubRepoItem {
   full_name:   string;   // "owner/repo"
@@ -143,7 +187,24 @@ export function openPR(req: OpenPRRequest): Promise<OpenPRResponse> {
   });
 }
 
+export function ciDeclare(req: CiDeclareRequest): Promise<CiDeclareResponse> {
+  return apiFetch<CiDeclareResponse>("/api/ci/declare", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export function ciRunStatus(repo: string, runId: string): Promise<CiRunStatusResponse> {
+  return apiFetch<CiRunStatusResponse>(
+    `/api/ci/run-status?repo=${encodeURIComponent(repo)}&run_id=${encodeURIComponent(runId)}`,
+  );
+}
+
 // ── User repo preference ───────────────────────────────────────────────────────
+
+export function fetchOpenPRs(repo: string): Promise<OpenPrItem[]> {
+  return apiFetch<OpenPrItem[]>(`/api/ci/prs?repo=${encodeURIComponent(repo)}`);
+}
 
 export function listGithubRepos(q = ""): Promise<GithubRepoItem[]> {
   const qs = q ? `?q=${encodeURIComponent(q)}` : "";
@@ -159,4 +220,12 @@ export function setActiveRepo(repo: string): Promise<{ repo: string | null }> {
 
 export function getActiveRepo(): Promise<{ repo: string | null }> {
   return apiFetch<{ repo: string | null }>("/api/user/repo");
+}
+
+export function getGithubStatus(): Promise<{ connected: boolean }> {
+  return apiFetch<{ connected: boolean }>("/api/user/github-status");
+}
+
+export function startGithubOAuth(): Promise<{ url: string }> {
+  return apiFetch<{ url: string }>("/api/auth/github/start");
 }

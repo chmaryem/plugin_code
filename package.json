@@ -79,6 +79,24 @@
         "icon": "$(git-commit)"
       },
       {
+        "command": "codeAuditor.scanAllGitChecks",
+        "title": "Smart Git: Scan All Checks",
+        "category": "Code Auditor",
+        "icon": "$(sync)"
+      },
+      {
+        "command": "codeAuditor.runImpactedTests",
+        "title": "Smart Git: Run Impacted Tests",
+        "category": "Code Auditor",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "codeAuditor.gitSessionDetail",
+        "title": "Smart Git: Session Detail",
+        "category": "Code Auditor",
+        "icon": "$(history)"
+      },
+      {
         "command": "codeAuditor.gitConflicts",
         "title": "Smart Git: Resolve Conflicts (Dry-run)",
         "category": "Code Auditor",
@@ -395,6 +413,11 @@
           "command": "codeAuditor.generateTests",
           "when": "view == codeAuditorTests",
           "group": "navigation"
+        },
+        {
+          "command": "codeAuditor.scanAllGitChecks",
+          "when": "view == codeAuditorSmartGit",
+          "group": "navigation"
         }
       ],
       "view/item/context": [
@@ -425,6 +448,9 @@
         { "command": "codeAuditor.generateTests" },
         { "command": "codeAuditor.openDashboard" },
         { "command": "codeAuditor.gitStatus" },
+        { "command": "codeAuditor.scanAllGitChecks" },
+        { "command": "codeAuditor.runImpactedTests" },
+        { "command": "codeAuditor.gitSessionDetail" },
         { "command": "codeAuditor.gitConflicts" },
         { "command": "codeAuditor.scanSecrets" },
         { "command": "codeAuditor.lintCommit" },

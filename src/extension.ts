@@ -15,6 +15,7 @@ import { StatusBarManager } from "./statusBar";
 import { IssuesTreeProvider } from "./treeView";
 import { TestsTreeProvider } from "./testView";
 import { SmartGitTreeProvider } from "./smartGitView";
+import { GitStateVersionTracker } from "./watch/GitStateVersionTracker";
 import { registerCommands } from "./commands";
 import { WatchInlineManager } from "./watch/WatchInlineManager";
 import { WatchCodeLensProvider } from "./watch/WatchCodeLensProvider";
@@ -179,6 +180,78 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
   });
 
+  // Feed the active editor context into the Tests panel empty state.
+  const TESTABLE_LANGS = new Set([
+    "python", "java", "javascript", "typescript",
+    "javascriptreact", "typescriptreact",
+  ]);
+  const updateTestActiveFile = (editor: vscode.TextEditor | undefined) => {
+    const lang = editor?.document.languageId;
+    const path = editor?.document.uri.fsPath;
+    if (lang && TESTABLE_LANGS.has(lang) && path) {
+      testTreeProvider.setActiveFile(path, lang);
+    } else {
+      testTreeProvider.setActiveFile(undefined, undefined);
+    }
+  };
+  context.subscriptions.push(
+    vscode.window.onDidChangeActiveTextEditor(updateTestActiveFile),
+  );
+  updateTestActiveFile(vscode.window.activeTextEditor);
+
+  // ── Startup scan: detect test files already on disk from prior sessions ───
+  const _testableExts: Record<string, string> = {
+    ".py": "python", ".java": "java",
+    ".js": "javascript", ".ts": "typescript",
+    ".jsx": "javascriptreact", ".tsx": "typescriptreact",
+  };
+  const _inferTestPath = (src: string, lang: string): string => {
+    const sep   = src.includes("/") ? "/" : "\\";
+    const parts = src.split(/[/\\]/);
+    const base  = parts.pop() ?? "";
+    const dot   = base.lastIndexOf(".");
+    const ext   = dot > 0 ? base.slice(dot) : "";
+    const stem  = ext ? base.slice(0, -ext.length) : base;
+    const dir   = parts.join(sep);
+    if (lang === "python")     return `${dir}${sep}test_${stem}${ext}`;
+    if (lang === "java")       return `${dir}${sep}${stem}Test${ext}`;
+    if (lang === "typescript" || lang === "typescriptreact") return `${dir}${sep}${stem}.spec${ext}`;
+    return `${dir}${sep}${stem}.test${ext}`;
+  };
+  const scanExistingTestFiles = async (): Promise<void> => {
+    for (const doc of vscode.workspace.textDocuments) {
+      const src  = doc.uri.fsPath;
+      const lang = _testableExts[src.slice(src.lastIndexOf(".")).toLowerCase()];
+      if (!lang) continue;
+      const testPath = _inferTestPath(src, lang);
+      try {
+        await vscode.workspace.fs.stat(vscode.Uri.file(testPath));
+        const raw = await vscode.workspace.fs.readFile(vscode.Uri.file(testPath));
+        testTreeProvider.markExistingTestFile(src, lang, testPath, Buffer.from(raw).toString("utf-8"));
+      } catch { /* test file doesn't exist — skip */ }
+    }
+  };
+  // Run after a short delay so the workspace is fully loaded.
+  setTimeout(() => { void scanExistingTestFiles(); }, 2000);
+
+  // Re-expose so clearTestResults can re-scan after clearing.
+  context.subscriptions.push(
+    vscode.commands.registerCommand("codeAuditor.rescanTestFiles", () => {
+      void scanExistingTestFiles();
+    }),
+  );
+
+  // ── Watch test file deletions → downgrade panel state to gap ─────────────
+  // Patterns covering all supported test conventions across languages.
+  const testFileWatcher = vscode.workspace.createFileSystemWatcher(
+    "**/{test_*,*_test,*.test,*.spec,*Test}.{py,java,js,ts,jsx,tsx}",
+  );
+  testFileWatcher.onDidDelete((uri) => {
+    // Find which source file was tracking this test file, then downgrade it.
+    testTreeProvider.onTestFileDeleted(uri.fsPath);
+  });
+  context.subscriptions.push(testFileWatcher);
+
   // ── Smart Git cockpit panel ────────────────────────────────────────────────────
   const smartGitProvider = new SmartGitTreeProvider();
   const smartGitView = vscode.window.createTreeView("codeAuditorSmartGit", {
@@ -188,11 +261,23 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   context.subscriptions.push(smartGitView);
 
   // Badge = number of blocking checks (secrets, conflicts, blocked readiness).
+  // The badge updates automatically on every tree change; clicking the panel
+  // title reveals the cockpit, where the Readiness row drives the next action.
   smartGitProvider.onDidChangeTreeData(() => {
     const blockers = smartGitProvider.blockerCount;
     smartGitView.badge = blockers > 0
-      ? { value: blockers, tooltip: `${blockers} Git blocker${blockers !== 1 ? "s" : ""} to resolve` }
+      ? { value: blockers, tooltip: `${blockers} Git blocker${blockers !== 1 ? "s" : ""} to resolve — open Smart Git` }
       : undefined;
+  });
+
+  // ── Git state tracker (native VS Code Git API) → staleness + auto-scan ─────
+  // Drives real-time freshness: stage/unstage/commit/branch changes mark the
+  // cockpit stale and schedule a debounced re-scan. Initialized async; command
+  // wiring (registerGitCommands) consumes it via RegisterCommandsOptions.
+  const gitTracker = new GitStateVersionTracker();
+  context.subscriptions.push(gitTracker);
+  void gitTracker.initialize(projectPath).then((ok) => {
+    smartGitProvider.setGitAvailable(ok);
   });
 
   let advancedDiagnosticsProvider: any | undefined;
@@ -202,6 +287,14 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   const watchCodeLensProvider = new WatchCodeLensProvider(watchInlineManager);
   const watchHoverProvider    = new WatchHoverProvider(watchInlineManager);
+
+  // Keep the Issues panel in sync with Watch mode events — no separate one-shot
+  // scan needed when Watch is active.
+  context.subscriptions.push(
+    watchInlineManager.onDidReceiveAnalysisResult((event) => {
+      treeProvider.updateFromWatchEvent(event);
+    }),
+  );
 
   const SUPPORTED_LANGS = [
     { language: "python" },
@@ -215,12 +308,34 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     { language: "csharp" },
   ];
 
-  const chatSidebarProvider = new ChatSidebarProvider(context.extensionUri, client);
+  const chatSidebarProvider = new ChatSidebarProvider(
+    context.extensionUri,
+    client,
+    context,            // workspaceState for local chat history
+    watchInlineManager, // live Watch issues for smart prompts + issue chip
+  );
 
   // ── Hardening: manager + sidebar cockpit + CodeLens ───────────────────────
   const hardeningManager      = new HardeningManager();
   const hardeningTreeProvider = new HardeningTreeProvider(hardeningManager, watchInlineManager);
   const hardeningCodeLens     = new HardeningCodeLensProvider(hardeningManager);
+
+  // ── Hardening → Issues Panel bridge ──────────────────────────────────────
+  // iter-0 scan: seed the Issues Panel with the full issue list immediately,
+  // so the developer sees issues while the agent is still running fixes.
+  context.subscriptions.push(
+    hardeningManager.onDidProduceResult((ev) => {
+      treeProvider.updateFromHardeningAnalysis(ev);
+    }),
+  );
+
+  // fix accepted: inject before/after inline into the matching issue row —
+  // dev sees "fix ✓" and can Preview & Apply directly from the Issues Panel.
+  context.subscriptions.push(
+    hardeningManager.onDidAcceptFix((ev) => {
+      treeProvider.injectHardeningFix(ev);
+    }),
+  );
 
   const hardeningView = vscode.window.createTreeView("codeAuditorHardening", {
     treeDataProvider: hardeningTreeProvider,
@@ -419,6 +534,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       hardeningManager,
       hardeningView: hardeningTreeProvider,
       notifProvider,
+      gitTracker,
       onWatchEvent: (event) => {
         if (event.type === "diagnostics_update") {
           void vscode.commands.executeCommand(

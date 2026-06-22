@@ -18,7 +18,7 @@
 
 import * as vscode from "vscode";
 import { WatchInlineManager } from "./WatchInlineManager";
-import { WatchIssue, WatchFix, findFixForIssue, fixHasReplacement, NormalizedWatchEvent } from "./WatchEventTypes";
+import { WatchIssue } from "./WatchEventTypes";
 
 // Minimal interface so we don't create a circular dependency on HardeningManager
 interface HardeningAwareManager {
@@ -104,7 +104,7 @@ export class WatchCodeLensProvider
 
     // ── Summary CodeLens (only when there are issues) ──────────────────────
     if (data && data.issues.length > 0) {
-      const { issues, fixes, event } = data;
+      const { issues, event } = data;
       const summaryTitle = buildSummaryTitle(issues);
       lenses.push(
         new vscode.CodeLens(topRange, {
@@ -114,19 +114,6 @@ export class WatchCodeLensProvider
           tooltip: "Click to browse all issues and available fixes",
         })
       );
-
-      // ── "Apply all fixable" CodeLens (only when fixes exist) ────────────
-      const fixableCount = countFixable(issues, fixes);
-      if (fixableCount > 0) {
-        lenses.push(
-          new vscode.CodeLens(topRange, {
-            title: `$(check-all) Apply ${fixableCount} fix${fixableCount > 1 ? "es" : ""}`,
-            command: "codeAuditor.applyAllFixes",
-            arguments: [event, filePath],
-            tooltip: "Apply all available AI fixes in one operation",
-          })
-        );
-      }
     } else {
       // No issues, but a signal exists → still anchor a clean header so the
       // developer knows Code Auditor looked at this file.
@@ -208,10 +195,4 @@ function buildSummaryTitle(issues: WatchIssue[]): string {
   return `${total} issue${total > 1 ? "s" : ""}${suffix}`;
 }
 
-function countFixable(issues: WatchIssue[], fixes: WatchFix[]): number {
-  return issues.filter((issue) => {
-    const fix = findFixForIssue(issue, fixes);
-    return fixHasReplacement(fix);
-  }).length;
-}
 

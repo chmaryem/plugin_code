@@ -270,6 +270,8 @@ export function createAndWireWatchController(
       event.filePath
     ) {
       try { impactDiagnostics.delete(vscode.Uri.file(event.filePath)); } catch { /**/ }
+      // If source changed and tests were generated, mark them as potentially stale.
+      _testTree?.markSourceChanged(event.filePath);
     }
   };
 

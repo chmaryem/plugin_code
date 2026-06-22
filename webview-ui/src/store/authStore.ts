@@ -2,7 +2,8 @@ import { create } from "zustand";
 import { authApi, type TokenOut, type UserOut } from "../api/authApi";
 import { ApiError } from "../api/client";
 
-const STORAGE_KEY = "ca:auth";
+const STORAGE_KEY      = "ca:auth";
+const CHAT_SESSION_PREFIX = "ca.chat.lastSession:";
 
 export type AuthStatus = "loading" | "idle" | "codeSent" | "authenticated" | "error";
 
@@ -32,6 +33,14 @@ function savePersisted(p: Persisted) {
 function clearPersisted() {
   try {
     localStorage.removeItem(STORAGE_KEY);
+    // Supprime les pointeurs de session chat pour éviter la fuite cross-user.
+    // Les données durables restent dans PostgreSQL — seul le pointeur local est effacé.
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key?.startsWith(CHAT_SESSION_PREFIX)) keysToRemove.push(key);
+    }
+    keysToRemove.forEach((k) => localStorage.removeItem(k));
   } catch {
     // Ignore storage errors.
   }
@@ -107,6 +116,10 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         devCode: undefined,
         busy: false,
       });
+      // Recharge la liste des conversations depuis PostgreSQL après authentification.
+      void import("./chatStore").then(({ useChatStore }) => {
+        void useChatStore.getState().listSessions();
+      });
     } catch (e) {
       const msg = e instanceof ApiError ? e.message : "Verification failed. Please try again.";
       set({ busy: false, error: msg });
@@ -141,6 +154,11 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         // Best-effort server-side revoke.
       }
     }
+    // Reset de l'état chat en mémoire AVANT clearSession pour éviter
+    // qu'un re-render intermédiaire affiche les conversations du précédent user.
+    void import("./chatStore").then(({ useChatStore }) => {
+      useChatStore.getState().reset();
+    });
     get().clearSession();
   },
 
@@ -161,6 +179,11 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     try {
       const me = await authApi.me(); // validates token; apiFetch auto-refreshes on 401
       set({ user: me, status: "authenticated" });
+      // Recharge les conversations de l'utilisateur depuis PostgreSQL au démarrage
+      // (page reload, ouverture du dashboard après un logout/login).
+      void import("./chatStore").then(({ useChatStore }) => {
+        void useChatStore.getState().listSessions();
+      });
     } catch {
       get().clearSession();
     }

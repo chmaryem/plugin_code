@@ -14,6 +14,10 @@ export interface IssueDiagnostic {
   source: string;
   code_snippet: string;
   suggestion: string | null;
+  // Phase B — per-issue intelligence provenance (optional, populated from Watch/backend)
+  confidence?: number;    // 0–1 LLM certainty for this specific finding
+  kg_matched?: boolean;   // true when a KG/KB pattern matched
+  rag_docs?: number;      // RAG documents used for this specific issue
 }
 
 export interface FixSuggestion {
@@ -34,6 +38,10 @@ export interface AnalysisResult {
   elapsed_seconds: number;
   rag_docs_used: number;
   raw_analysis: string;
+  // Phase B — file-level intelligence provenance (optional)
+  strategy_reason?: string;       // why this analysis strategy was selected
+  impacted_files?: string[];      // downstream files that depend on this one
+  related_test_files?: string[];  // test files that cover this file
 }
 
 export interface ServerStats {
@@ -142,6 +150,14 @@ export interface GenerateTestsResponse {
   cached: boolean;
 }
 
+export interface RunTestsResponse {
+  test_file: string;
+  run_success: boolean;
+  run_error_summary: string | null;
+  duration_seconds: number;
+  error: string;
+}
+
 export interface ApplyPatchRequest {
   project_path: string;
   file_path: string;
@@ -170,6 +186,30 @@ export interface GitResponse {
   cross_pr_report: Record<string, unknown>;
   pr_description: Record<string, unknown>;
   errors: string[];
+}
+
+/** Verdict agrégé de préparation au commit (POST /git/commit-readiness). */
+export interface CommitReadinessCheck {
+  id:       string;   // secrets | conflicts | lint | impact | session
+  state:    "ok" | "warn" | "error" | "skipped";
+  summary:  string;
+  blocking: boolean;
+  detail:   Record<string, unknown>;
+}
+
+export interface CommitReadinessReport {
+  score:         number;
+  verdict:       "READY" | "WARN" | "BLOCKED";
+  blockers:      string[];
+  warnings:      string[];
+  branch:        string;
+  staged_files:  Array<{ path: string; status: string }>;
+  staged_count:  number;
+  lines_added:   number;
+  lines_removed: number;
+  checks:        Record<string, CommitReadinessCheck>;
+  success:       boolean;
+  error:         string | null;
 }
 
 export class BackendClient {
@@ -321,6 +361,17 @@ export class BackendClient {
     });
   }
 
+  /** F5 — aggregate commit readiness (secrets+conflicts+lint+impact → verdict). */
+  async commitReadiness(
+    projectPath: string,
+    commitMessage = "",
+  ): Promise<GitResponse> {
+    return this.post("/api/git/commit-readiness", {
+      project_path:   projectPath,
+      commit_message: commitMessage,
+    });
+  }
+
   // PR/GitHub Smart Git functions (review, readiness, description, cross-PR) live
   // in the dashboard's cloud surface, not in this local-only extension client.
 
@@ -338,6 +389,19 @@ export class BackendClient {
     });
   }
 
+  /** Execute an existing test file without regenerating (POST /run-tests). */
+  async runTests(
+    testFile: string,
+    projectPath: string = "",
+    language: string = "python",
+  ): Promise<RunTestsResponse> {
+    return this.post<RunTestsResponse>("/run-tests", {
+      test_file: testFile,
+      project_path: projectPath,
+      language,
+    });
+  }
+
   /** Approve a learned KB rule suggested by the watch (pending → active KB). */
   async approveKbRule(language: string, pattern: string): Promise<unknown> {
     return this.post("/api/kb/approve", { language, pattern });
@@ -350,6 +414,69 @@ export class BackendClient {
 
   async getStats(): Promise<ServerStats> {
     return this.get<ServerStats>("/stats");
+  }
+
+  // ── Extension chat history (PostgreSQL — separate from dashboard) ─────────
+
+  /** Upsert a chat session and replace all its messages in one call. */
+  async syncExtensionChat(
+    sessionId: string,
+    title: string,
+    workspace: string,
+    messages: Array<{ role: string; text: string; timestamp?: number; contextFile?: string }>
+  ): Promise<void> {
+    await this.post("/api/extension/chat/sync", {
+      session_id: sessionId,
+      title,
+      workspace,
+      messages,
+    });
+  }
+
+  /** List extension chat sessions for the authenticated user. */
+  async getExtensionChatSessions(): Promise<Array<{
+    session_id: string;
+    title: string;
+    workspace: string | null;
+    message_count: number;
+    created_at: string;
+    updated_at: string;
+  }>> {
+    return this.get("/api/extension/chat/sessions");
+  }
+
+  /** Load messages for a specific extension chat session. */
+  async getExtensionChatSession(sessionId: string): Promise<{
+    session_id: string;
+    title: string;
+    messages: Array<{ role: string; text: string; timestamp: number | null; context_file: string | null }>;
+  }> {
+    return this.get(`/api/extension/chat/sessions/${encodeURIComponent(sessionId)}`);
+  }
+
+  /** Upsert session + append a single message (efficient, no full-replace). */
+  async appendExtensionChatMessage(
+    sessionId:   string,
+    title:       string,
+    workspace:   string,
+    message:     { role: string; text: string; timestamp?: number; contextFile?: string }
+  ): Promise<void> {
+    await this.post("/api/extension/chat/messages", {
+      session_id: sessionId,
+      title,
+      workspace,
+      message,
+    });
+  }
+
+  /** Rename an extension chat session title. */
+  async renameExtensionChatSession(sessionId: string, title: string): Promise<void> {
+    await this.patch(`/api/extension/chat/sessions/${encodeURIComponent(sessionId)}`, { title });
+  }
+
+  /** Delete an extension chat session and its messages (with JWT retry). */
+  async deleteExtensionChatSession(sessionId: string): Promise<void> {
+    await this.delete(`/api/extension/chat/sessions/${encodeURIComponent(sessionId)}`);
   }
 
   async getAllResults(): Promise<Record<string, AnalysisResult>> {
@@ -423,7 +550,8 @@ export class BackendClient {
     sessionId = "",
     targetFile = "",
     handlers: StreamChatHandlers = {},
-    context: EditorChatContext = {}
+    context: EditorChatContext = {},
+    signal?: AbortSignal
   ): Promise<void> {
     const url = `${this.baseUrl}/api/chat/stream`;
 
@@ -435,6 +563,7 @@ export class BackendClient {
         Accept: "text/event-stream",
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
+      signal,
       body: JSON.stringify({
         message,
         project_path: projectPath,
@@ -638,7 +767,15 @@ export class BackendClient {
     return this.request<T>("POST", path, body);
   }
 
-  private async request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+  private async patch<T>(path: string, body: unknown): Promise<T> {
+    return this.request<T>("PATCH", path, body);
+  }
+
+  private async delete<T>(path: string): Promise<T> {
+    return this.request<T>("DELETE", path);
+  }
+
+  private async request<T>(method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<T> {
     const url = `${this.baseUrl}${path}`;
 
     const send = async (): Promise<Response> => {

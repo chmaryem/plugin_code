@@ -75,6 +75,12 @@ export class DiagnosticsProvider implements vscode.Disposable {
       return;
     }
 
+    // Skip if not authenticated — avoids flooding the backend console with 401s.
+    const headers = await authHeaders();
+    if (!headers.Authorization) {
+      return;
+    }
+
     try {
       const url =
         `${this.backendUrl}/api/diagnostics` +
@@ -82,7 +88,7 @@ export class DiagnosticsProvider implements vscode.Disposable {
         `&project=${encodeURIComponent(this.getProjectPath())}` +
         `&analyze_if_missing=false`;
 
-      const response = await fetch(url, { headers: await authHeaders() });
+      const response = await fetch(url, { headers });
 
       if (!response.ok) {
         this.log(`GET /api/diagnostics failed: ${response.status}`);

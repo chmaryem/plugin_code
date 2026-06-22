@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { streamChat, type ChatRequestBody } from "../api/chatStream";
 import { apiFetch } from "../api/client";
 import { useProjectStore } from "./projectStore";
+import { useUiStore } from "./uiStore";
 
 export type ChatRole = "user" | "assistant";
 
@@ -21,9 +22,17 @@ export interface ChatMessage {
   /** Transient "thinking" label driven by SSE status/plan events. */
   status?: string;
   intent?: string;
+  contextLevel?: string;
   error?: string;
   /** Which project-state sources (git, ci, tests, security…) fed this answer. */
   contextSources?: string[];
+  /** Dashboard context snapshot used for this answer (shown in context card). */
+  meta?: {
+    repository?: string;
+    branch?: string;
+    module?: string;
+    targetFile?: string;
+  };
 }
 
 /** Max characters of file content inlined into the prompt, per attachment. */
@@ -58,7 +67,13 @@ interface ChatState {
 
   sendMessage: (text: string, attachments?: ChatAttachment[]) => Promise<void>;
   stop: () => void;
+  /** Efface la conversation courante (ne supprime PAS les données PostgreSQL). */
   clear: () => Promise<void>;
+  /**
+   * Reset complet appelé au logout : vide messages, sessions et sessionId en
+   * mémoire uniquement. Ne touche pas PostgreSQL ni les données durables.
+   */
+  reset: () => void;
   loadHistory: (sessionId: string) => Promise<void>;
   listSessions: () => Promise<void>;
   deleteSession: (sessionId: string) => Promise<void>;
@@ -123,12 +138,21 @@ export const useChatStore = create<ChatState>((set, get) => ({
       streaming: false,
       attachments: attachments.map((a) => ({ name: a.name })),
     };
+    const activePage = useUiStore.getState().activePage;
+
+    // Meta snapshot shown in the context card under each assistant reply
+    const msgMeta = {
+      module:     activePage || "",
+      targetFile: project.activeFile || "",
+    };
+
     const assistantMsg: ChatMessage = {
       id: newId(),
       role: "assistant",
       content: "",
       streaming: true,
       status: "Thinking…",
+      meta: msgMeta,
     };
 
     set((s) => ({
@@ -145,13 +169,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }));
 
     const body: ChatRequestBody = {
-      message: messageToSend,
-      project_path: project.projectPath || ".",
-      session_id: get().sessionId,
-      target_file: project.activeFile,
-      cursor_line: project.cursorLine,
+      message:       messageToSend,
+      project_path:  project.projectPath || ".",
+      session_id:    get().sessionId,
+      target_file:   project.activeFile,
+      cursor_line:   project.cursorLine,
       active_function: project.activeFunction,
       selected_text: project.selectedText,
+      // Dashboard context — enriches agent reasoning (branch/repo detected by backend)
+      active_module: activePage || "",
     };
 
     abortController = new AbortController();
@@ -163,7 +189,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
             patchAssistant({ status: ev.content });
             break;
           case "plan":
-            patchAssistant({ intent: ev.intent });
+            patchAssistant({ intent: ev.intent, contextLevel: ev.context_level });
             break;
           case "token":
             set((s) => ({
@@ -180,8 +206,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
               persistSessionId(ev.session_id);
             }
             patchAssistant({
-              streaming: false,
-              status: undefined,
+              streaming:    false,
+              status:       undefined,
+              intent:       ev.intent ?? undefined,
+              contextLevel: ev.context_level ?? undefined,
               contextSources: ev.context_sources?.length ? ev.context_sources : undefined,
             });
             void get().listSessions();
@@ -217,6 +245,22 @@ export const useChatStore = create<ChatState>((set, get) => ({
   clear: async () => {
     get().stop();
     set({ messages: [], error: "", sessionId: "" });
+    persistSessionId("");
+  },
+
+  reset: () => {
+    // Interrompt le streaming en cours si nécessaire
+    abortController?.abort();
+    abortController = null;
+    // Vide l'état mémoire sans toucher PostgreSQL
+    set({
+      messages:      [],
+      sessionId:     "",
+      isStreaming:   false,
+      error:         "",
+      sessions:      [],
+      isHistoryOpen: false,
+    });
     persistSessionId("");
   },
 

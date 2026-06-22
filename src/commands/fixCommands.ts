@@ -6,7 +6,6 @@
  *   codeAuditor.previewWatchFix
  *   codeAuditor.previewIssueFix
  *   codeAuditor.applyInlineFix
- *   codeAuditor.applyAllFixes
  *   codeAuditor.browseFileIssues
  *   codeAuditor.showAllIssuesQuickPick (alias legacy)
  *   codeAuditor.showIssueQuickPick     (alias legacy)
@@ -22,10 +21,11 @@ import { WatchInlineManager } from "../watch/WatchInlineManager";
 import { NormalizedWatchEvent, fixHasReplacement } from "../watch/WatchEventTypes";
 import { ChatSidebarProvider } from "../webview/ChatSidebarProvider";
 import {
-  smartApplyFix, applyAllFixesInFile, buildPreviewText, getFixForEvent,
+  smartApplyFix, buildPreviewText, getFixForEvent,
+  findNormalizedMatch, detectChangedLines,
 } from "./fixHelpers";
 import { buildFixPrompt } from "./chatCommands";
-import { flash, openIssueFile, getFileName, getErrorMessage } from "./shared";
+import { flash, openIssueFile } from "./shared";
 
 export function registerFixCommands(
   context:             vscode.ExtensionContext,
@@ -129,39 +129,35 @@ export function registerFixCommands(
           return;
         }
 
-        const originalDoc  = await vscode.workspace.openTextDocument(
-          vscode.Uri.file(filePath),
-        );
+        const uri          = vscode.Uri.file(filePath);
+        const originalDoc  = await vscode.workspace.openTextDocument(uri);
         const originalText = originalDoc.getText();
         const current      = fix.current_code ?? "";
         const fixed        = fix.fixed_code;
 
-        const normalizeWs = (s: string) =>
-          s.split(/\r?\n/).map((l) => l.trimEnd()).join("\n").trim();
-
+        // ── Build preview in memory (B4: always operate on originalText) ─────
+        // findNormalizedMatch returns offsets mapped into originalText, so the
+        // content outside the replaced snippet is never normalised/trimmed.
         let previewText: string | undefined;
+
         if (current.trim() && originalText.includes(current)) {
           previewText = originalText.replace(current, fixed);
         } else if (current.trim()) {
-          const normDoc     = normalizeWs(originalText);
-          const normCurrent = normalizeWs(current);
-          if (normCurrent && normDoc.includes(normCurrent)) {
-            previewText = normDoc.replace(normCurrent, normalizeWs(fixed));
+          const match = findNormalizedMatch(originalText, current);
+          if (match) {
+            previewText =
+              originalText.slice(0, match.start) + fixed + originalText.slice(match.end);
           }
         }
 
+        // ── Anchor not found — offer manual fallback ──────────────────────────
         if (!previewText) {
           const fileName = filePath.replace(/\\/g, "/").split("/").pop() ?? filePath;
 
           if (_line > 0) {
-            const ed = await vscode.window.showTextDocument(originalDoc, {
-              preview: false,
-            });
+            const ed = await vscode.window.showTextDocument(originalDoc, { preview: false });
             const lp = new vscode.Position(Math.max(0, _line - 1), 0);
-            ed.revealRange(
-              new vscode.Range(lp, lp),
-              vscode.TextEditorRevealType.InCenter,
-            );
+            ed.revealRange(new vscode.Range(lp, lp), vscode.TextEditorRevealType.InCenter);
             ed.selection = new vscode.Selection(lp, lp);
           }
 
@@ -185,78 +181,56 @@ export function registerFixCommands(
           return;
         }
 
-        const editor = await vscode.window.showTextDocument(originalDoc, {
-          preview: false,
+        // ── B1: show diff BEFORE any change — apply only on explicit confirm ──
+        const previewDoc = await vscode.workspace.openTextDocument({
+          content:  previewText,
+          language: originalDoc.languageId,
         });
 
-        if (_line > 0) {
-          const problemPos = new vscode.Position(Math.max(0, _line - 1), 0);
-          editor.revealRange(
-            new vscode.Range(problemPos, problemPos),
-            vscode.TextEditorRevealType.InCenter,
-          );
-        }
-
-        const applyEdit    = new vscode.WorkspaceEdit();
-        const matchIdx     = current.trim() ? originalText.indexOf(current) : -1;
-        let insertStart: vscode.Position;
-        let insertLineCount: number;
-
-        if (matchIdx >= 0) {
-          insertStart     = originalDoc.positionAt(matchIdx);
-          insertLineCount = fixed.split("\n").length;
-          const end       = originalDoc.positionAt(matchIdx + current.length);
-          applyEdit.replace(
-            originalDoc.uri,
-            new vscode.Range(insertStart, end),
-            fixed,
-          );
-        } else {
-          insertStart     = originalDoc.positionAt(0);
-          insertLineCount = previewText.split("\n").length;
-          const full      = new vscode.Range(
-            originalDoc.positionAt(0),
-            originalDoc.positionAt(originalText.length),
-          );
-          applyEdit.replace(originalDoc.uri, full, previewText);
-        }
-
-        const applied = await vscode.workspace.applyEdit(applyEdit);
-        if (!applied) { flash("$(error) Failed to apply fix preview."); return; }
-
-        const addedDeco = vscode.window.createTextEditorDecorationType({
-          backgroundColor: new vscode.ThemeColor("diffEditor.insertedLineBackground"),
-          isWholeLine:     true,
-        });
-        const insertedRange = new vscode.Range(
-          insertStart,
-          new vscode.Position(
-            insertStart.line + Math.max(0, insertLineCount - 1),
-            0,
-          ),
+        await vscode.commands.executeCommand(
+          "vscode.diff",
+          uri,
+          previewDoc.uri,
+          `Fix Preview: ${issueLabel}`,
+          { preview: true },
         );
-        editor.setDecorations(addedDeco, [insertedRange]);
-        editor.revealRange(insertedRange, vscode.TextEditorRevealType.InCenter);
 
         const choice = await vscode.window.showQuickPick(
           [
-            { label: "$(check) Keep this fix",            value: "keep" },
-            { label: "$(discard) Undo — restore original", value: "undo" },
+            { label: "$(check) Apply this fix",         value: "apply"  },
+            { label: "$(close) Cancel — keep original", value: "cancel" },
           ],
           {
             title:       `Fix Preview · ${issueLabel}`,
-            placeHolder: "Review the highlighted change above — keep or undo?",
+            placeHolder: "Review the diff above — apply the change?",
           },
         );
-        addedDeco.dispose();
 
-        if (choice?.value === "keep") {
-          await originalDoc.save();
-          flash("$(check) Fix applied and saved.");
+        if (choice?.value !== "apply") return; // Escape / Cancel: document untouched
+
+        // ── Apply after explicit confirmation ─────────────────────────────────
+        const applyEdit = new vscode.WorkspaceEdit();
+        const matchIdx  = current.trim() ? originalText.indexOf(current) : -1;
+
+        if (matchIdx >= 0) {
+          const start = originalDoc.positionAt(matchIdx);
+          const end   = originalDoc.positionAt(matchIdx + current.length);
+          applyEdit.replace(uri, new vscode.Range(start, end), fixed);
         } else {
-          await vscode.commands.executeCommand("undo");
-          flash("$(discard) Fix reverted.");
+          const full = new vscode.Range(
+            originalDoc.positionAt(0),
+            originalDoc.positionAt(originalText.length),
+          );
+          applyEdit.replace(uri, full, previewText);
         }
+
+        const applied = await vscode.workspace.applyEdit(applyEdit);
+        if (!applied) { flash("$(error) Failed to apply fix."); return; }
+
+        // Snapshot + green highlight → Keep & Save / Undo via top-of-file CodeLens
+        const changedLines = detectChangedLines(originalText, previewText, _line);
+        watchInlineManager?.setPendingFix(filePath, changedLines, originalText);
+        flash("$(check) Fix applied — Keep & Save or Undo via the CodeLens buttons.", 5000);
       },
     ),
   );
@@ -285,30 +259,6 @@ export function registerFixCommands(
         }
 
         await smartApplyFix(editor, fix!, issue, watchInlineManager);
-      },
-    ),
-  );
-
-  // ── applyAllFixes ───────────────────────────────────────────────────────────
-  context.subscriptions.push(
-    vscode.commands.registerCommand(
-      "codeAuditor.applyAllFixes",
-      async (event?: NormalizedWatchEvent, filePath?: string) => {
-        const targetPath  = filePath ??
-          vscode.window.activeTextEditor?.document.uri.fsPath;
-        let   targetEvent = event;
-
-        if (!targetEvent && targetPath) {
-          const data = watchInlineManager?.getDataForFile(targetPath);
-          if (data) targetEvent = data.event;
-        }
-
-        if (!targetEvent || !targetPath) {
-          flash("$(info) No Code Auditor data for this file.");
-          return;
-        }
-
-        await applyAllFixesInFile(targetEvent, targetPath, watchInlineManager);
       },
     ),
   );
@@ -518,11 +468,31 @@ export function registerFixCommands(
       async (filePath?: string) => {
         const targetPath = filePath ??
           vscode.window.activeTextEditor?.document.uri.fsPath;
-        if (targetPath) {
-          watchInlineManager?.clearPendingFix(targetPath);
-          watchInlineManager?.restoreFileIssues(targetPath);
+        if (!targetPath) return;
+
+        // Read the snapshot before clearPendingFix discards it
+        const snapshot = watchInlineManager?.getFixSnapshot(targetPath);
+        watchInlineManager?.clearPendingFix(targetPath);
+        watchInlineManager?.restoreFileIssues(targetPath);
+
+        if (snapshot !== undefined) {
+          // Targeted rollback: restore exact pre-fix content without disturbing
+          // any unrelated edits the developer made after applying the fix.
+          const uri  = vscode.Uri.file(targetPath);
+          const doc  = await vscode.workspace.openTextDocument(uri);
+          const edit = new vscode.WorkspaceEdit();
+          edit.replace(
+            uri,
+            new vscode.Range(doc.positionAt(0), doc.positionAt(doc.getText().length)),
+            snapshot,
+          );
+          await vscode.workspace.applyEdit(edit);
+        } else {
+          // Legacy fallback: no snapshot stored (e.g. fix applied before this version)
+          await vscode.commands.executeCommand("undo");
         }
-        await vscode.commands.executeCommand("undo");
+
+        flash("$(discard) Fix reverted.");
       },
     ),
   );

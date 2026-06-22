@@ -25,7 +25,7 @@
  */
 
 import * as vscode from "vscode";
-import { HardeningManager, HardeningSession, HardeningStatus } from "./HardeningManager";
+import { HardeningManager, HardeningSession, HardeningStatus, AttemptResult } from "./HardeningManager";
 import { WatchInlineManager } from "../watch/WatchInlineManager";
 import { WatchSeverity } from "../watch/WatchEventTypes";
 
@@ -86,7 +86,7 @@ class SessionGroup extends vscode.TreeItem {
 
 // ─── Detail rows inside a session ────────────────────────────────────────────
 
-type RowKind = "idle" | "file" | "score" | "progress" | "issue" | "patches" | "status";
+type RowKind = "idle" | "file" | "score" | "progress" | "issue" | "patches" | "status" | "action" | "approach" | "verify" | "log";
 
 class HardeningRow extends vscode.TreeItem {
   constructor(
@@ -219,57 +219,126 @@ export class HardeningTreeProvider
     const rows: HardeningRow[] = [];
     const fileName = s.filePath.replace(/\\/g, "/").split("/").pop() ?? s.filePath;
 
-    // File
+    // ── Always visible: file · score · progress ───────────────────────────
     rows.push(new HardeningRow(
       "File", fileName, "file-code",
       new vscode.ThemeColor("foreground"),
       { title: "Open file", command: "vscode.open", arguments: [vscode.Uri.file(s.filePath)] },
-      "file"
+      "file",
     ));
 
-    // Score
-    const delta    = s.scoreCurrent - s.scoreBefore;
-    const deltaStr = delta > 0 ? ` (+${delta})` : delta < 0 ? ` (${delta})` : "";
+    const delta     = s.scoreCurrent - s.scoreBefore;
+    const deltaStr  = delta > 0 ? ` (+${delta})` : delta < 0 ? ` (${delta})` : "";
     const scoreDesc = s.scoreBefore > 0
       ? `${s.scoreBefore} → ${s.scoreCurrent}${deltaStr}`
-      : `${s.scoreCurrent}`;
+      : s.scoreCurrent > 0 ? `${s.scoreCurrent}` : "analyzing…";
     const scoreColor =
       s.scoreCurrent >= 80 ? new vscode.ThemeColor("charts.green")  :
       s.scoreCurrent >= 60 ? new vscode.ThemeColor("charts.yellow") :
-                             new vscode.ThemeColor("charts.red");
-    rows.push(new HardeningRow("Score", scoreDesc, "symbol-number", scoreColor, undefined, "score"));
+      s.scoreCurrent >   0 ? new vscode.ThemeColor("charts.red")    :
+                             new vscode.ThemeColor("foreground");
+    rows.push(new HardeningRow("Score", scoreDesc, "graph", scoreColor, undefined, "score"));
 
-    // Progress
     const progressIcon = s.status === "running" ? "sync~spin" : "milestone";
     rows.push(new HardeningRow(
       "Progress", `Iteration ${s.iteration} / ${s.maxIterations}`,
-      progressIcon, new vscode.ThemeColor("foreground"), undefined, "progress"
+      progressIcon, new vscode.ThemeColor("foreground"), undefined, "progress",
     ));
 
-    // Current fix (only when present)
-    if (s.currentIssue) {
+    // ── AWAITING: issue context + verification + decision buttons ──────────
+    if (s.status === "awaiting" && s.currentPatch) {
+      const patch = s.currentPatch;
+
       rows.push(new HardeningRow(
-        "Fixing", s.currentIssue.slice(0, 70),
-        "bug", new vscode.ThemeColor("editorWarning.foreground"), undefined, "issue"
+        "Issue", patch.issue_summary.slice(0, 70),
+        "bug", new vscode.ThemeColor("editorWarning.foreground"), undefined, "issue",
+      ));
+
+      if (patch.approach) {
+        rows.push(new HardeningRow(
+          "Approach", patch.approach.slice(0, 70),
+          "lightbulb", new vscode.ThemeColor("charts.yellow"), undefined, "approach",
+        ));
+      }
+
+      const verifyParts: string[] = [];
+      if (patch.static_ok)            verifyParts.push("syntax ✓");
+      if (patch.tests_ok === true)    verifyParts.push("tests ✓");
+      else if (patch.tests_ok === false) verifyParts.push("tests ✗");
+      else                            verifyParts.push("tests pending");
+      const verifyColor =
+        patch.tests_ok === false || !patch.static_ok
+          ? new vscode.ThemeColor("editorWarning.foreground")
+          : new vscode.ThemeColor("charts.green");
+      rows.push(new HardeningRow(
+        "Verified", verifyParts.join("  ·  "),
+        "shield", verifyColor, undefined, "verify",
+      ));
+
+      // Decision buttons — prominent in the tree so the dev doesn't need to
+      // scroll to the CodeLens or remember keyboard shortcuts
+      rows.push(new HardeningRow(
+        "Keep & apply fix", "",
+        "check", new vscode.ThemeColor("charts.green"),
+        { title: "Keep", command: "codeAuditor.hardenKeep", arguments: [s.filePath] },
+        "action",
+      ));
+      rows.push(new HardeningRow(
+        "Show diff", "",
+        "diff", new vscode.ThemeColor("charts.blue"),
+        { title: "Show Diff", command: "codeAuditor.hardenShowDiff", arguments: [s.filePath] },
+        "action",
+      ));
+      rows.push(new HardeningRow(
+        "Reject this fix", "",
+        "close", new vscode.ThemeColor("editorError.foreground"),
+        { title: "Reject", command: "codeAuditor.hardenReject", arguments: [s.filePath] },
+        "action",
+      ));
+      rows.push(new HardeningRow(
+        "Skip issue", "",
+        "debug-step-over", new vscode.ThemeColor("descriptionForeground"),
+        { title: "Skip", command: "codeAuditor.hardenSkip", arguments: [s.filePath] },
+        "action",
+      ));
+
+    } else if (s.status === "running") {
+      // Running: show what the agent is currently processing
+      if (s.currentIssue) {
+        rows.push(new HardeningRow(
+          "Fixing", s.currentIssue.slice(0, 70),
+          "loading~spin", new vscode.ThemeColor("charts.blue"), undefined, "issue",
+        ));
+      }
+    } else {
+      // Done / error: show patches count + status
+      rows.push(new HardeningRow(
+        "Patches",
+        s.patchesStaged === 0 ? "none applied" : `${s.patchesStaged} applied to editor`,
+        s.patchesStaged > 0 ? "check-all" : "circle-outline",
+        s.patchesStaged > 0 ? new vscode.ThemeColor("charts.green") : new vscode.ThemeColor("foreground"),
+        undefined, "patches",
+      ));
+      const { icon, color, desc, cmd } = statusRowInfo(s);
+      rows.push(new HardeningRow(
+        "Status", desc, icon, color,
+        cmd ? { title: desc, command: cmd, arguments: [s.filePath] } : undefined,
+        "status",
       ));
     }
 
-    // Patches
-    rows.push(new HardeningRow(
-      "Patches",
-      s.patchesStaged === 0 ? "none yet" : `${s.patchesStaged} applied to editor`,
-      s.patchesStaged > 0 ? "check-all" : "circle-outline",
-      s.patchesStaged > 0 ? new vscode.ThemeColor("charts.green") : new vscode.ThemeColor("foreground"),
-      undefined, "patches"
-    ));
-
-    // Status
-    const { icon, color, desc, cmd } = statusRowInfo(s);
-    rows.push(new HardeningRow(
-      "Status", desc, icon, color,
-      cmd ? { title: desc, command: cmd, arguments: [s.filePath] } : undefined,
-      "status"
-    ));
+    // ── Attempt log — last 4 entries, shown for all statuses ─────────────
+    if (s.attemptLog.length > 0) {
+      const logEntries = s.attemptLog.slice(-4);
+      for (const entry of logEntries) {
+        const { logIcon, logColor } = attemptRowStyle(entry.result);
+        rows.push(new HardeningRow(
+          entry.summary.slice(0, 52),
+          entry.result === "pending" ? "in progress…" : entry.result.replace("_", " "),
+          logIcon, logColor, undefined, "log",
+        ));
+      }
+    }
 
     return rows;
   }
@@ -293,6 +362,16 @@ function sessionIcon(status: HardeningStatus): vscode.ThemeIcon {
     case "done":     return new vscode.ThemeIcon("shield-check", new vscode.ThemeColor("charts.green"));
     case "error":    return new vscode.ThemeIcon("error",        new vscode.ThemeColor("editorError.foreground"));
     default:         return new vscode.ThemeIcon("sparkle");
+  }
+}
+
+function attemptRowStyle(result: AttemptResult): { logIcon: string; logColor: vscode.ThemeColor } {
+  switch (result) {
+    case "kept":     return { logIcon: "check",          logColor: new vscode.ThemeColor("charts.green") };
+    case "rejected": return { logIcon: "close",          logColor: new vscode.ThemeColor("charts.red") };
+    case "skipped":  return { logIcon: "debug-step-over",logColor: new vscode.ThemeColor("descriptionForeground") };
+    case "no_fix":   return { logIcon: "warning",        logColor: new vscode.ThemeColor("charts.yellow") };
+    default:         return { logIcon: "loading~spin",   logColor: new vscode.ThemeColor("charts.blue") };
   }
 }
 

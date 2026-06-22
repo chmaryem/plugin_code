@@ -11,8 +11,29 @@
  */
 
 import * as vscode from "vscode";
+import type { IssueDiagnostic, FixSuggestion } from "../backendClient";
 
 // ─── Public types ──────────────────────────────────────────────────────────────
+
+/** Emitted when hardening_analyze produces a fresh issue list for a file. */
+export interface HardeningAnalysisResult {
+  filePath:  string;
+  language:  string;
+  score:     number;
+  issues:    IssueDiagnostic[];
+  fixes:     FixSuggestion[];
+  iteration: number;
+}
+
+/** Emitted when a fix is accepted (verdict=accepted) for an issue. */
+export interface HardeningFixAccepted {
+  filePath:     string;
+  issueId:      string;      // same key as _issue_id() in hardening_graph.py
+  issueSummary: string;
+  currentCode:  string;
+  patchedCode:  string;
+  approach:     string;
+}
 
 export interface HardeningPatch {
   issue_id:      string;
@@ -32,6 +53,13 @@ export type HardeningStatus =
   | "done"
   | "error";
 
+export type AttemptResult = "kept" | "rejected" | "skipped" | "no_fix" | "pending";
+
+export interface AttemptEntry {
+  summary: string;       // e.g. "[CRITICAL] SQL injection · line 42"
+  result:  AttemptResult;
+}
+
 export interface HardeningSession {
   sessionId:     string;
   filePath:      string;
@@ -47,6 +75,7 @@ export interface HardeningSession {
   doneReason:    string;
   errorMsg:      string;
   cancelFn:      (() => void) | null;  // abort the SSE stream
+  attemptLog:    AttemptEntry[];       // chronological history of what the agent tried
 }
 
 // ─── HardeningManager ─────────────────────────────────────────────────────────
@@ -60,6 +89,23 @@ export class HardeningManager implements vscode.Disposable {
   // Fires when a patch arrives and needs a diff shown to the developer
   private readonly _onAwaiting = new vscode.EventEmitter<HardeningSession>();
   public readonly onAwaiting = this._onAwaiting.event;
+
+  // ── Issues Panel bridge events ─────────────────────────────────────────────
+
+  /**
+   * Fires when hardening_analyze completes — carries the full issue+fix list
+   * so the Issues Panel can refresh without waiting for the hardening loop to end.
+   */
+  private readonly _onAnalysisResult = new vscode.EventEmitter<HardeningAnalysisResult>();
+  public readonly onDidProduceResult = this._onAnalysisResult.event;
+
+  /**
+   * Fires when hardening_decide emits verdict=accepted.
+   * The Issues Panel uses this to inject the fix into the matching issue row
+   * and mark it "fix ✓ (hardening)" — dev can still Preview & Apply or ignore.
+   */
+  private readonly _onFixAccepted = new vscode.EventEmitter<HardeningFixAccepted>();
+  public readonly onDidAcceptFix = this._onFixAccepted.event;
 
   /** One session per normalized file path. */
   private readonly sessions = new Map<string, HardeningSession>();
@@ -87,6 +133,7 @@ export class HardeningManager implements vscode.Disposable {
       doneReason:    "",
       errorMsg:      "",
       cancelFn:      null,
+      attemptLog:    [],
     };
 
     this.sessions.set(path, session);
@@ -178,7 +225,25 @@ export class HardeningManager implements vscode.Disposable {
         s.scoreCurrent = score;
         s.iteration    = iter;
         s.status       = "running";
-        s.currentIssue = `Analyzing (${(event.issues as unknown[])?.length ?? 0} issues found)`;
+        const rawIssues = (event.issues as unknown[]) ?? [];
+        s.currentIssue = `Analyzing (${rawIssues.length} issues found)`;
+
+        // Bridge → Issues Panel: push fresh issue+fix list as an AnalysisResult.
+        // Only on iteration 0 (first scan) — avoids re-flooding the panel on
+        // every re-analyze. Subsequent accepted fixes update the panel via
+        // onDidAcceptFix instead.
+        if (iter === 0 && rawIssues.length > 0) {
+          const issues = rawIssues as IssueDiagnostic[];
+          const fixes  = ((event.fixes as unknown[]) ?? []) as FixSuggestion[];
+          this._onAnalysisResult.fire({
+            filePath:  s.filePath,
+            language:  s.language,
+            score,
+            issues,
+            fixes,
+            iteration: iter,
+          });
+        }
         break;
       }
 
@@ -190,15 +255,23 @@ export class HardeningManager implements vscode.Disposable {
         s.iteration    = Number(event.iteration ?? s.iteration);
         s.status       = "running";
         s.currentIssue = `[${sev.toUpperCase()}] ${msg}${tryN > 1 ? ` (try ${tryN})` : ""}`;
+        // Log each attempt so the sidebar can show what the agent tried
+        s.attemptLog.push({ summary: s.currentIssue, result: "pending" });
         break;
       }
 
-      case "hardening_fix":
-        s.status = "running";
+      case "hardening_fix": {
+        // Show a status prefix on the CURRENT issue label without accumulating it.
+        // s.currentIssue is always set fresh by hardening_plan; here we only
+        // prepend a one-word status so successive fix events don't snowball.
+        const baseLabel = s.currentIssue
+          .replace(/^(?:Fix generated|No fix produced) · /, "");
+        s.status       = "running";
         s.currentIssue = event.has_fix
-          ? `Fix generated · ${s.currentIssue}`
-          : `No fix produced · ${s.currentIssue}`;
+          ? `Fix generated · ${baseLabel}`
+          : `No fix produced · ${baseLabel}`;
         break;
+      }
 
       case "hardening_verify":
         s.status = "running";
@@ -208,6 +281,27 @@ export class HardeningManager implements vscode.Disposable {
         const verdict = String(event.verdict ?? "");
         if (verdict === "accepted") {
           s.patchesStaged += 1;
+
+          // Bridge → Issues Panel: signal the fix so the panel can inject
+          // before/after inline and offer Preview & Apply to the developer.
+          const patch = (event.patch ?? {}) as Record<string, unknown>;
+          this._onFixAccepted.fire({
+            filePath:     s.filePath,
+            issueId:      String(patch.issue_id      ?? ""),
+            issueSummary: String(patch.issue_summary ?? ""),
+            currentCode:  String(patch.original_code ?? ""),
+            patchedCode:  String(patch.patched_code  ?? ""),
+            approach:     String(patch.approach      ?? ""),
+          });
+        }
+        // Resolve the most recent pending log entry
+        const logResult: AttemptResult =
+          verdict === "accepted" ? "kept"     :
+          verdict === "rejected" ? "rejected" :
+          verdict === "skipped"  ? "skipped"  : "no_fix";
+        const last = s.attemptLog[s.attemptLog.length - 1];
+        if (last && last.result === "pending") {
+          last.result = logResult;
         }
         break;
       }

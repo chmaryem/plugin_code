@@ -18,13 +18,17 @@ export interface ChatRequestBody {
   active_function?: string;
   selected_text?: string;
   visible_range?: [number, number];
+  /** Dashboard context — enriches the agent's reasoning */
+  active_module?: string;
+  branch?: string;
+  active_repository?: string;
 }
 
 export type ChatStreamEvent =
   | { type: "status"; content: string }
-  | { type: "plan"; intent: string }
+  | { type: "plan"; intent: string; context_level?: string }
   | { type: "token"; content: string }
-  | { type: "done"; session_id: string; context_sources?: string[] }
+  | { type: "done"; session_id: string; intent?: string; context_level?: string; context_sources?: string[] }
   | { type: "error"; content: string };
 
 function backendBase(): string {

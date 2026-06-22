@@ -77,6 +77,10 @@ export class WatchInlineManager implements vscode.Disposable {
   private readonly _onChange = new vscode.EventEmitter<void>();
   public readonly onDidChangeData = this._onChange.event;
 
+  /** Fires after each analysis_result — lets IssuesTreeProvider stay in sync. */
+  private readonly _onAnalysisResult = new vscode.EventEmitter<NormalizedWatchEvent>();
+  public readonly onDidReceiveAnalysisResult = this._onAnalysisResult.event;
+
   /** Analysis data keyed by normalized fsPath. */
   private readonly dataByFile = new Map<string, FileWatchData>();
 
@@ -95,6 +99,14 @@ export class WatchInlineManager implements vscode.Disposable {
    * Key: normalized fsPath, Value: 0-based line numbers that changed.
    */
   private readonly pendingFixes = new Map<string, number[]>();
+
+  /**
+   * Content snapshots captured just before a fix is applied.
+   * Used by undoInlineFix for a targeted rollback that does not disturb the
+   * VS Code undo stack or any unrelated edits the developer has made.
+   * Key: normalized fsPath, Value: full document text before the fix.
+   */
+  private readonly _fixSnapshots = new Map<string, string>();
 
   private readonly disposables: vscode.Disposable[] = [];
 
@@ -198,6 +210,7 @@ export class WatchInlineManager implements vscode.Disposable {
     }
 
     this._onChange.fire();
+    this._onAnalysisResult.fire(event);
   }
 
   /** Get analysis data for a specific file. */
@@ -298,6 +311,7 @@ export class WatchInlineManager implements vscode.Disposable {
     const normalizedPath = this.normalizePath(filePath);
     this.dataByFile.delete(normalizedPath);
     this.pendingFixes.delete(normalizedPath);
+    this._fixSnapshots.delete(normalizedPath);
     this.analyzingFiles.delete(normalizedPath);
     this.testGapByFile.delete(normalizedPath);
     this.impactByFile.delete(normalizedPath);
@@ -309,6 +323,7 @@ export class WatchInlineManager implements vscode.Disposable {
   public clearAll(): void {
     this.dataByFile.clear();
     this.pendingFixes.clear();
+    this._fixSnapshots.clear();
     this.analyzingFiles.clear();
     this.testGapByFile.clear();
     this.impactByFile.clear();
@@ -323,9 +338,12 @@ export class WatchInlineManager implements vscode.Disposable {
    * an inline diff view while the developer reviews the applied change.
    * The highlight is removed when the file is saved or undone.
    */
-  public setPendingFix(filePath: string, changedLines: number[]): void {
+  public setPendingFix(filePath: string, changedLines: number[], snapshot?: string): void {
     const normalizedPath = this.normalizePath(filePath);
     this.pendingFixes.set(normalizedPath, changedLines);
+    if (snapshot !== undefined) {
+      this._fixSnapshots.set(normalizedPath, snapshot);
+    }
 
     for (const editor of vscode.window.visibleTextEditors) {
       if (editor.document.uri.fsPath === normalizedPath) {
@@ -336,13 +354,14 @@ export class WatchInlineManager implements vscode.Disposable {
     this._onChange.fire(); // CodeLens will show "Keep" / "Undo" buttons
   }
 
-  /** Remove the pending fix highlight (after Keep or Undo). */
+  /** Remove the pending fix highlight (after Keep or Undo) and discard the snapshot. */
   public clearPendingFix(filePath: string): void {
     const normalizedPath = this.normalizePath(filePath);
     if (!this.pendingFixes.has(normalizedPath)) {
       return;
     }
     this.pendingFixes.delete(normalizedPath);
+    this._fixSnapshots.delete(normalizedPath);
 
     for (const editor of vscode.window.visibleTextEditors) {
       if (editor.document.uri.fsPath === normalizedPath) {
@@ -356,6 +375,15 @@ export class WatchInlineManager implements vscode.Disposable {
   /** Returns true if there is a pending (unconfirmed) fix for this file. */
   public hasPendingFix(filePath: string): boolean {
     return this.pendingFixes.has(this.normalizePath(filePath));
+  }
+
+  /**
+   * Returns the document content captured just before the last applied fix.
+   * Used by undoInlineFix for a targeted rollback that does not touch any
+   * unrelated changes the developer may have made after applying the fix.
+   */
+  public getFixSnapshot(filePath: string): string | undefined {
+    return this._fixSnapshots.get(this.normalizePath(filePath));
   }
 
   /**
@@ -479,6 +507,7 @@ export class WatchInlineManager implements vscode.Disposable {
     }
     FIX_APPLIED_DEC.dispose();
     this._onChange.dispose();
+    this._onAnalysisResult.dispose();
   }
 }
 

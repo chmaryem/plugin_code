@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Bot,
+  FileCode2,
   GitBranch,
+  GitPullRequest,
   History,
+  Layers,
   Loader2,
   Paperclip,
   Plus,
@@ -27,9 +30,9 @@ function lastSessionKey(projectPath: string): string {
 
 const suggestions = [
   "Can I safely deploy this? Give me the full picture.",
-  "What should I fix next before committing?",
-  "Show me the security and quality issues in this file",
-  "Am I missing tests anywhere risky?",
+  "What changed since my last commit?",
+  "Explain what this file does and its risks.",
+  "Is my CI/CD pipeline ready to merge?",
 ];
 
 /** Maps a project_state_context key to a short label + icon for the source chips. */
@@ -138,9 +141,19 @@ export function ChatAgentPage() {
         <div className="flex items-center gap-2">
           <button
             onClick={() => setActivePage("cicd")}
-            className="rounded-lg px-3 py-1.5 text-xs font-semibold text-slate-400 hover:bg-caSurface hover:text-white"
+            title="Open CI/CD panel"
+            className="flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold text-slate-400 hover:bg-caSurface hover:text-white"
           >
+            <Rocket size={12} />
             CI/CD
+          </button>
+          <button
+            onClick={() => setActivePage("git")}
+            title="Open Smart Git panel"
+            className="flex items-center gap-1 rounded-lg px-3 py-1.5 text-xs font-semibold text-slate-400 hover:bg-caSurface hover:text-white"
+          >
+            <GitPullRequest size={12} />
+            Smart Git
           </button>
           <button
             onClick={toggleHistory}
@@ -249,9 +262,33 @@ export function ChatAgentPage() {
                       </div>
                     ) : null}
 
+                    {/* Context card — shown after streaming completes */}
+                    {!m.streaming && (m.meta?.module || m.meta?.targetFile || m.intent) ? (
+                      <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                        {m.meta?.module && m.meta.module !== "assistant" ? (
+                          <span className="flex items-center gap-1 rounded-md border border-caBorder/50 bg-caSurface px-2 py-0.5 text-[10px] text-slate-500">
+                            <Layers size={9} className="text-caPrimary/60" />
+                            {m.meta.module}
+                          </span>
+                        ) : null}
+                        {m.meta?.targetFile ? (
+                          <span className="flex items-center gap-1 rounded-md border border-caBorder/50 bg-caSurface px-2 py-0.5 font-mono text-[10px] text-slate-500">
+                            <FileCode2 size={9} className="text-caPrimary/60" />
+                            {m.meta.targetFile.split(/[\\/]/).pop()}
+                          </span>
+                        ) : null}
+                        {m.intent && m.intent !== "question" ? (
+                          <span className="flex items-center gap-1 rounded-md border border-caPrimary/20 bg-caPrimary/5 px-2 py-0.5 text-[10px] font-medium text-caPrimary/70">
+                            <GitBranch size={9} />
+                            {m.intent.replace(/_/g, " ")}
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : null}
+
                     {m.error ? (
-                      <div className="mt-2 rounded-xl border border-caDanger/30 bg-caDanger/10 px-3 py-2 text-xs text-caDanger">
-                        {m.error}
+                      <div className="mt-2 rounded-xl border border-caDanger/30 bg-caDanger/10 px-3 py-2 text-xs font-medium text-caDanger">
+                        ⚠ {m.error}
                       </div>
                     ) : null}
                   </div>

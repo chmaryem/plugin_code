@@ -2,15 +2,16 @@ import { useEffect } from "react";
 import { Loader2 } from "lucide-react";
 import { Sidebar } from "./Sidebar";
 import { TopBar } from "./TopBar";
-import { RightPanel } from "./RightPanel";
 import { useUiStore } from "../../store/uiStore";
 import { useAuthStore } from "../../store/authStore";
+import { useSettingsStore } from "../../store/settingsStore";
 import { LoginPage } from "../../features/auth/LoginPage";
 import { SettingsPage } from "../../features/settings/SettingsPage";
 import { WatchPage } from "../../features/watch/WatchPage";
 import { CicdDashboardPage } from "../../features/cicd/CicdDashboardPage";
 import { ChatAgentPage } from "../../features/chat/ChatAgentPage";
 import { GitSmartPage } from "../../features/git/GitSmartPage";
+import { HistoryPage } from "../../features/history/HistoryPage";
 
 function PlaceholderPage({
   title,
@@ -69,16 +70,19 @@ function ActivePage() {
       );
 
     case "history":
-      return (
-        <PlaceholderPage
-          title="History"
-          description="Past conversations, known CI failures, Redis memory and previous fixes."
-        />
-      );
+      return <HistoryPage />;
 
     default:
       return <ChatAgentPage />;
   }
+}
+
+function ThemeApplier() {
+  const theme = useSettingsStore((s) => s.settings?.user?.theme ?? "dark");
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+  }, [theme]);
+  return null;
 }
 
 export function MainLayout() {
@@ -113,18 +117,15 @@ export function MainLayout() {
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-caBg text-slate-100">
+      <ThemeApplier />
       <Sidebar />
 
       <div className="flex min-w-0 flex-1 flex-col">
         <TopBar />
 
-        <div className="flex min-h-0 flex-1">
-          <main className="min-w-0 flex-1">
-            <ActivePage />
-          </main>
-
-          <RightPanel />
-        </div>
+        <main className="min-h-0 flex-1 min-w-0">
+          <ActivePage />
+        </main>
       </div>
     </div>
   );

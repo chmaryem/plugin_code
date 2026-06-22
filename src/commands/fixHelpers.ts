@@ -12,7 +12,7 @@
 import * as vscode from "vscode";
 import {
   WatchFix, WatchIssue, WSDiffHunk,
-  NormalizedWatchEvent, findFixForIssue, fixHasReplacement,
+  NormalizedWatchEvent, findFixForIssue,
 } from "../watch/WatchEventTypes";
 import { WatchInlineManager } from "../watch/WatchInlineManager";
 import { flash } from "./shared";
@@ -174,7 +174,9 @@ export async function handleFixSuccess(
   const changedLines = detectChangedLines(originalText, doc.getText(), issue?.line);
 
   if (changedLines.length > 0) {
-    watchInlineManager?.setPendingFix(filePath, changedLines);
+    // Pass originalText as snapshot so undoInlineFix can restore exactly this
+    // state without touching the VS Code undo stack.
+    watchInlineManager?.setPendingFix(filePath, changedLines, originalText);
   }
   if (issue?.line != null) {
     watchInlineManager?.clearIssueAtLine(filePath, issue.line);
@@ -279,72 +281,6 @@ export async function smartApplyFix(
 
   flash("$(warning) Couldn't anchor this fix — try 'Ask AI' from Browse issues.", 5000);
   return false;
-}
-
-// ─── Application de tous les fixes d'un fichier ──────────────────────────────
-
-/**
- * Applique TOUS les fixes disponibles d'un fichier en une seule opération texte.
- * Traite de bas en haut (par numéro de ligne) pour éviter les décalages de position.
- */
-export async function applyAllFixesInFile(
-  event: NormalizedWatchEvent,
-  filePath: string,
-  watchInlineManager: WatchInlineManager | undefined,
-): Promise<void> {
-  const uri    = vscode.Uri.file(filePath);
-  const doc    = await vscode.workspace.openTextDocument(uri);
-  const editor = await vscode.window.showTextDocument(doc);
-
-  const pairs = event.issues
-    .map((issue, i) => ({ issue, fix: getFixForEvent(event, i) }))
-    .filter((p) => fixHasReplacement(p.fix))
-    .sort((a, b) => (b.issue.line ?? 0) - (a.issue.line ?? 0));
-
-  if (pairs.length === 0) {
-    flash("$(info) No fixable issues in this file.");
-    return;
-  }
-
-  let text  = doc.getText();
-  let count = 0;
-
-  for (const { fix } of pairs) {
-    if (!fix) continue;
-    const current = String(fix.current_code || "");
-    const fixed   = String(fix.fixed_code   ?? "");
-
-    if (current.trim() && text.includes(current)) {
-      text = text.replace(current, fixed);
-      count++;
-      continue;
-    }
-    const match = findNormalizedMatch(text, current);
-    if (match) {
-      text = text.slice(0, match.start) + fixed + text.slice(match.end);
-      count++;
-    }
-  }
-
-  if (count === 0) {
-    flash("$(warning) Couldn't auto-apply fixes — code may have changed since analysis.", 5000);
-    return;
-  }
-
-  const fullRange = new vscode.Range(
-    doc.positionAt(0),
-    doc.positionAt(doc.getText().length),
-  );
-  const ok = await editor.edit((b) => b.replace(fullRange, text));
-
-  if (ok) {
-    watchInlineManager?.clearFile(filePath);
-    await doc.save();
-    const skipped = pairs.length - count;
-    const msg = `$(check) Applied ${count} fix${count > 1 ? "es" : ""}` +
-      (skipped > 0 ? ` · ${skipped} left for manual review` : "");
-    flash(msg);
-  }
 }
 
 // ─── Preview helper ───────────────────────────────────────────────────────────

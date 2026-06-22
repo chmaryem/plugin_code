@@ -13,7 +13,7 @@
 
 import * as vscode from "vscode";
 
-import { BackendClient } from "../backendClient";
+import { BackendClient, RunTestsResponse } from "../backendClient";
 import { WatchInlineManager } from "../watch/WatchInlineManager";
 import { NormalizedWatchEvent } from "../watch/WatchEventTypes";
 import {
@@ -144,51 +144,60 @@ export async function generateTestsForFile(
         ].filter(Boolean).join(" · ");
         flash(`${runLabel} — ${fileName}${extras ? `  (${extras})` : ""}`, 6000);
 
-        // ── Afficher le code généré à côté de la source ──────────────────
-        const doc = await vscode.workspace.openTextDocument({
-          content: result.test_code,
+        // ── Preview diff (source vide vs code généré) ────────────────────
+        const originalUri = vscode.Uri.parse(
+          `untitled:${finalTestPath.split(/[/\\]/).pop()}.original`,
+        );
+        const generatedUri = vscode.Uri.parse(
+          `untitled:${finalTestPath.split(/[/\\]/).pop()}`,
+        );
+        // Open a temp doc with the generated code as the "right" side of the diff
+        const generatedDoc = await vscode.workspace.openTextDocument({
+          content:  result.test_code,
           language,
         });
-        await vscode.window.showTextDocument(doc, vscode.ViewColumn.Beside);
+        const originalDoc = await vscode.workspace.openTextDocument({
+          content:  "",
+          language,
+        });
+        await vscode.commands.executeCommand(
+          "vscode.diff",
+          originalDoc.uri,
+          generatedDoc.uri,
+          `Tests generated — ${fileName}`,
+          { preview: true, viewColumn: vscode.ViewColumn.Beside },
+        );
 
-        // ── Sauvegarder via QuickPick (pas de popup) ─────────────────────
+        // ── Un seul QuickPick — pas de dialog OS ─────────────────────────
+        const testFileName = finalTestPath.split(/[/\\]/).pop() ?? "test file";
         const save = await vscode.window.showQuickPick(
           [
             {
-              label:       "$(save)    Save test file",
+              label:       "$(save) Save to disk",
               value:       "save",
-              description: finalTestPath.split(/[/\\]/).pop(),
+              description: testFileName,
+              detail:      finalTestPath,
             },
             {
               label:       "$(discard) Keep as scratch",
               value:       "scratch",
-              description: "unsaved — tests panel still tracks it",
+              description: "unsaved — Tests panel still tracks it",
             },
           ],
-          { title: `Tests generated for ${fileName}`, placeHolder: "Save to disk?" },
+          {
+            title:       `Tests generated for ${fileName}`,
+            placeHolder: "Write the test file to disk?",
+          },
         );
         if (save?.value === "save") {
-          const uri = await vscode.window.showSaveDialog({
-            defaultUri: vscode.Uri.file(finalTestPath),
-            filters:    {
-              "Source files": [
-                language === "python"     ? "py"   :
-                language === "java"       ? "java" :
-                language === "typescript" || language === "typescriptreact" ? "ts" : "js",
-              ],
-            },
-            title: "Save generated tests",
-          });
-          if (uri) {
-            await vscode.workspace.fs.writeFile(
-              uri,
-              Buffer.from(result.test_code, "utf-8"),
-            );
-            const saved = await vscode.workspace.openTextDocument(uri);
-            await vscode.window.showTextDocument(saved, vscode.ViewColumn.Beside);
-            _testTree?.updateFromGeneration(filePath, language, uri.fsPath, result);
-            flash(`$(check) Test file saved — ${uri.fsPath.split(/[/\\]/).pop()}`, 4000);
-          }
+          const saveUri = vscode.Uri.file(finalTestPath);
+          await vscode.workspace.fs.writeFile(
+            saveUri,
+            Buffer.from(result.test_code, "utf-8"),
+          );
+          const saved = await vscode.workspace.openTextDocument(saveUri);
+          await vscode.window.showTextDocument(saved, vscode.ViewColumn.Beside);
+          flash(`$(check) Saved — ${testFileName}`, 4000);
         }
       } catch (error: unknown) {
         _testTree?.removeFile(filePath);
@@ -285,16 +294,65 @@ export function registerTestCommands(
   );
 
   // ── runTests ───────────────────────────────────────────────────────────────
+  // Runs an EXISTING test file without regenerating. If no test file exists yet,
+  // offers to generate first. This separates "run" from "generate+write+run".
   context.subscriptions.push(
     vscode.commands.registerCommand(
       "codeAuditor.runTests",
       async (filePath?: string) => {
         const targetFile = filePath ??
           vscode.window.activeTextEditor?.document.uri.fsPath;
-        if (!targetFile) { flash("$(info) Open a file to run its tests."); return; }
+        if (!targetFile) { flash("$(info) Open a source file to run its tests."); return; }
 
-        const fileName = getFileName(targetFile);
-        const lang     = vscode.window.activeTextEditor?.document.languageId ?? "python";
+        const lang         = resolveLanguage(targetFile);
+        const fileName     = getFileName(targetFile);
+        const projectPath  = getWorkspacePath();
+        const testFilePath = inferTestFilePath(targetFile, lang);
+
+        // Check whether the test file already exists on disk
+        let testFileExists = false;
+        try {
+          await vscode.workspace.fs.stat(vscode.Uri.file(testFilePath));
+          testFileExists = true;
+        } catch { /* does not exist */ }
+
+        // Also check the panel state — it may have the path from a prior generation
+        const panelState   = _testTree?.getStateForFile(targetFile);
+        const resolvedTest = panelState?.testFilePath ?? (testFileExists ? testFilePath : null);
+
+        if (!resolvedTest) {
+          // No test file — offer to generate first
+          const choice = await vscode.window.showQuickPick(
+            [
+              { label: "$(beaker) Generate tests first", value: "generate" },
+              { label: "$(close) Cancel",                value: "cancel"   },
+            ],
+            { title: `No test file found for ${fileName}`, placeHolder: "What would you like to do?" },
+          );
+          if (choice?.value === "generate") {
+            await generateTestsForFile(client, targetFile, projectPath, fileName, lang);
+          }
+          return;
+        }
+
+        // If the test file exists only in panel memory (not yet saved to disk),
+        // write it now so the backend can execute it.
+        const diskPath = resolvedTest;
+        const panelCode = panelState?.rawCode ?? "";
+        try {
+          await vscode.workspace.fs.stat(vscode.Uri.file(resolvedTest));
+        } catch {
+          if (!panelCode) {
+            flash("$(warning) No test code to save — generate tests first.", 5000);
+            return;
+          }
+          await vscode.workspace.fs.writeFile(
+            vscode.Uri.file(resolvedTest),
+            Buffer.from(panelCode, "utf-8"),
+          );
+          flash(`$(save) Auto-saved ${resolvedTest.split(/[/\\]/).pop()} before run`, 2500);
+        }
+
         _testTree?.markGenerating(targetFile, lang);
 
         await vscode.window.withProgress(
@@ -305,8 +363,8 @@ export function registerTestCommands(
           },
           async () => {
             try {
-              const result = await client.generateTests(
-                targetFile, getWorkspacePath(), true, true,
+              const result: RunTestsResponse = await client.runTests(
+                diskPath, projectPath, lang,
               );
 
               if (result.error) {
@@ -315,36 +373,39 @@ export function registerTestCommands(
                 return;
               }
 
-              const finalTestPath =
-                result.test_file || inferTestFilePath(targetFile, lang);
-              _testTree?.updateFromGeneration(targetFile, lang, finalTestPath, result);
+              // Reconstruct a minimal GenerateTestsResponse shape so updateFromGeneration
+              // can reuse the existing panel update logic (avoids a second API type).
+              _testTree?.updateFromGeneration(targetFile, lang, diskPath, {
+                test_file:         diskPath,
+                test_code:         panelCode,
+                framework:         panelState?.framework ?? "",
+                rag_docs_used:     panelState?.ragDocsUsed ?? 0,
+                validated:         true,
+                incremental:       false,
+                error:             "",
+                run_success:       result.run_success,
+                run_error_summary: result.run_error_summary ?? null,
+                cached:            false,
+              });
 
-              if (result.run_success === true) {
-                const count = (result.test_code?.match(/def test_/g) ?? []).length;
+              if (result.run_success) {
                 if (_testStatusBar) {
-                  _testStatusBar.text            = `$(pass-filled) ${count}/${count} passing · ${fileName}`;
+                  _testStatusBar.text            = `$(pass-filled) Tests passing · ${fileName}`;
                   _testStatusBar.backgroundColor = undefined;
-                  _testStatusBar.tooltip         = "All tests pass — click to regenerate";
+                  _testStatusBar.tooltip         = `All tests pass (${result.duration_seconds}s)`;
                   _testStatusBar.show();
                   setTimeout(() => _testStatusBar?.hide(), 120_000);
                 }
-                flash(`$(pass-filled) All tests passing — ${fileName}`, 5000);
-              } else if (result.run_success === false) {
+                flash(`$(pass-filled) All tests passing — ${fileName}  (${result.duration_seconds}s)`, 5000);
+              } else {
                 if (_testStatusBar) {
                   _testStatusBar.text            = `$(testing-error-icon) Tests failing · ${fileName}`;
                   _testStatusBar.backgroundColor = new vscode.ThemeColor("statusBarItem.errorBackground");
-                  _testStatusBar.tooltip         = result.run_error_summary ??
-                    "Tests failed — open Tests panel for details";
+                  _testStatusBar.tooltip         = result.run_error_summary ?? "Tests failed — see Tests panel";
                   _testStatusBar.show();
                 }
-                const summary =
-                  result.run_error_summary?.split("\n")[0] ?? "see Tests panel";
+                const summary = result.run_error_summary?.split("\n")[0] ?? "see Tests panel";
                 flash(`$(testing-error-icon) Tests failing · ${summary}`, 7000);
-              } else {
-                flash(
-                  `$(beaker) Test file written · ${fileName} — run results not available`,
-                  5000,
-                );
               }
             } catch (error: unknown) {
               _testTree?.removeFile(targetFile);
@@ -369,9 +430,11 @@ export function registerTestCommands(
 
   // ── clearTestResults ───────────────────────────────────────────────────────
   context.subscriptions.push(
-    vscode.commands.registerCommand("codeAuditor.clearTestResults", () => {
+    vscode.commands.registerCommand("codeAuditor.clearTestResults", async () => {
       _testTree?.clearAll();
       _testStatusBar?.hide();
+      // Re-scan disk so test files that still exist on disk reappear immediately.
+      await vscode.commands.executeCommand("codeAuditor.rescanTestFiles");
     }),
   );
 }

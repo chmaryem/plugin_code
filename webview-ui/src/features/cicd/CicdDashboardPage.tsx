@@ -8,7 +8,6 @@ import {
   Download,
   ExternalLink,
   FileCode,
-  GitBranch,
   GitPullRequest,
   Loader2,
   PlayCircle,
@@ -16,9 +15,10 @@ import {
   ShieldAlert,
   Sparkles,
   Workflow,
+  X,
   XCircle,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   useCicdStore,
   type GeneratedFile,
@@ -26,7 +26,9 @@ import {
   type PipelineStep,
   type PipelineStepStatus,
   type ProjectDetection,
+  type StepDetails,
 } from "../../store/cicdStore";
+import { RepoPicker } from "./RepoPicker";
 
 function cn(...classes: Array<string | false | null | undefined>) {
   return classes.filter(Boolean).join(" ");
@@ -161,12 +163,172 @@ function MiniStat({
   );
 }
 
+// ── Step Detail Panel ─────────────────────────────────────────────────────────
+
+function subScoreStatus(pct: number): PipelineStepStatus {
+  if (pct >= 80) return "success";
+  if (pct >= 40) return "warning";
+  return "failed";
+}
+
+function StepDetailPanel({
+  step,
+  issues,
+  onClose,
+}: {
+  step: PipelineStep;
+  issues: PipelineIssue[];
+  onClose: () => void;
+}) {
+  const tone       = statusColor(step.status);
+  const stepIssues = issues.filter((i) => i.stepId === step.id && !i.applied);
+  const details: StepDetails = step.details ?? { subScores: [], blockers: [], warnings: [] };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-black/50 backdrop-blur-sm"
+      onClick={onClose}
+    >
+      <div
+        className="relative flex h-full w-full max-w-md flex-col overflow-auto border-l border-caBorder bg-caSurface shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div className="sticky top-0 z-10 flex items-center justify-between border-b border-caBorder bg-caSurface px-6 py-4">
+          <div className="flex items-center gap-3">
+            <div className={cn("flex h-9 w-9 items-center justify-center rounded-xl border", tone.border, tone.bg, tone.text)}>
+              {step.status === "success" ? <CheckCircle2 size={16} /> :
+               step.status === "failed"  ? <XCircle size={16} /> :
+               step.status === "warning" ? <AlertTriangle size={16} /> :
+               step.status === "running" ? <Loader2 size={16} className="animate-spin" /> :
+               <Workflow size={16} />}
+            </div>
+            <div>
+              <h2 className="text-sm font-black text-white">{step.label}</h2>
+              <p className="text-xs text-slate-500">{step.tool} · {step.duration}</p>
+            </div>
+          </div>
+          <button onClick={onClose} className="rounded-lg p-1.5 text-slate-400 hover:bg-caSurface2 hover:text-white">
+            <X size={18} />
+          </button>
+        </div>
+
+        <div className="flex-1 space-y-5 p-6">
+          {/* Overall score */}
+          <div className={cn("rounded-2xl border p-4", tone.border, tone.bg)}>
+            <div className="mb-3 flex items-center justify-between">
+              <span className="text-xs font-bold text-slate-400 uppercase tracking-widest">Overall Score</span>
+              <span className={cn("text-3xl font-black", tone.text)}>{step.score}%</span>
+            </div>
+            <div className="h-2.5 overflow-hidden rounded-full bg-black/30">
+              <div className={cn("h-full rounded-full transition-all", tone.bar)} style={{ width: `${step.score}%` }} />
+            </div>
+            <div className={cn("mt-3 inline-block rounded-full border px-2.5 py-0.5 text-[10px] font-black uppercase", tone.border, tone.text)}>
+              {step.status}
+            </div>
+          </div>
+
+          {/* Sub-scores breakdown */}
+          {details.subScores.length > 0 && (
+            <div>
+              <p className="mb-3 text-[10px] font-black uppercase tracking-[0.2em] text-caPrimary">Score breakdown</p>
+              <div className="space-y-2.5">
+                {details.subScores.map((sub) => {
+                  const st = subScoreStatus(sub.pct);
+                  const c  = statusColor(st);
+                  return (
+                    <div key={sub.label} className="rounded-xl border border-caBorder bg-caBg p-3">
+                      <div className="mb-2 flex items-center justify-between text-xs">
+                        <span className="font-semibold text-slate-300">{sub.label}</span>
+                        <span className={cn("font-black", c.text)}>
+                          {sub.score}/{sub.max} pts &nbsp;·&nbsp; {sub.pct}%
+                        </span>
+                      </div>
+                      <div className="h-1.5 overflow-hidden rounded-full bg-slate-700">
+                        <div className={cn("h-full rounded-full", c.bar)} style={{ width: `${sub.pct}%` }} />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Blockers */}
+          {details.blockers.length > 0 && (
+            <div>
+              <p className="mb-3 text-[10px] font-black uppercase tracking-[0.2em] text-caDanger">Blockers ({details.blockers.length})</p>
+              <div className="space-y-2">
+                {details.blockers.map((b, i) => (
+                  <div key={i} className="flex items-start gap-2 rounded-xl border border-caDanger/30 bg-caDanger/10 p-3">
+                    <XCircle size={13} className="mt-0.5 shrink-0 text-caDanger" />
+                    <p className="text-xs leading-5 text-rose-200">{b}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Warnings */}
+          {details.warnings.length > 0 && (
+            <div>
+              <p className="mb-3 text-[10px] font-black uppercase tracking-[0.2em] text-caWarning">Warnings ({details.warnings.length})</p>
+              <div className="space-y-2">
+                {details.warnings.map((w, i) => (
+                  <div key={i} className="flex items-start gap-2 rounded-xl border border-caWarning/30 bg-caWarning/10 p-3">
+                    <AlertTriangle size={13} className="mt-0.5 shrink-0 text-caWarning" />
+                    <p className="text-xs leading-5 text-yellow-200">{w}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Status description */}
+          <div>
+            <p className="mb-2 text-[10px] font-black uppercase tracking-[0.2em] text-slate-500">Status detail</p>
+            <p className="text-sm leading-6 text-slate-300">{step.description}</p>
+          </div>
+
+          {/* Related open issues */}
+          {stepIssues.length > 0 ? (
+            <div>
+              <p className="mb-3 text-[10px] font-black uppercase tracking-[0.2em] text-caPrimary">
+                Open issues ({stepIssues.length})
+              </p>
+              <div className="space-y-2">
+                {stepIssues.map((issue) => (
+                  <div key={issue.id} className={cn("rounded-xl border p-3", severityClass(issue.severity))}>
+                    <span className="text-[10px] font-black uppercase">{issue.severity}</span>
+                    <p className="mt-1 text-xs font-bold leading-5">{issue.title}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : step.status === "success" ? (
+            <div className="flex flex-col items-center gap-2 rounded-xl border border-caSuccess/30 bg-caSuccess/10 p-4 text-caSuccess">
+              <CheckCircle2 size={20} />
+              <p className="text-xs font-bold">No issues for this step</p>
+            </div>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Pipeline Step Chart ───────────────────────────────────────────────────────
+
 function PipelineStepChart({
   steps,
   generatedFiles,
+  selectedStepId,
+  onStepClick,
 }: {
   steps: PipelineStep[];
   generatedFiles: GeneratedFile[];
+  selectedStepId: string | null;
+  onStepClick: (step: PipelineStep) => void;
 }) {
   const averageScore = steps.length
     ? Math.round(
@@ -178,7 +340,8 @@ function PipelineStepChart({
     <div className="space-y-4">
       <div className="grid gap-3 xl:grid-cols-7">
         {steps.map((step, index) => {
-          const tone = statusColor(step.status);
+          const tone     = statusColor(step.status);
+          const selected = selectedStepId === step.id;
 
           return (
             <div key={step.id} className="relative">
@@ -187,10 +350,12 @@ function PipelineStepChart({
               ) : null}
 
               <div
+                onClick={() => onStepClick(step)}
                 className={cn(
-                  "relative min-h-[235px] rounded-2xl border p-4",
+                  "relative min-h-[235px] cursor-pointer rounded-2xl border p-4 transition-all hover:ring-2 hover:ring-caPrimary/40",
                   tone.border,
                   tone.bg,
+                  selected && "ring-2 ring-caPrimary",
                 )}
               >
                 <div
@@ -608,11 +773,115 @@ function GeneratedFilesCard({
   );
 }
 
+// ── PR Picker ─────────────────────────────────────────────────────────────────
+
+function PrPicker() {
+  const { repoName, openPrs, loadingPrs, selectedPr, fetchOpenPrs, pickPr } =
+    useCicdStore();
+  const [open, setOpen] = useState(false);
+  const containerRef    = useRef<HTMLDivElement>(null);
+
+  // Close on outside click
+  useEffect(() => {
+    function onOutside(e: MouseEvent) {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node))
+        setOpen(false);
+    }
+    if (open) document.addEventListener("mousedown", onOutside);
+    return () => document.removeEventListener("mousedown", onOutside);
+  }, [open]);
+
+  function handleOpen() {
+    setOpen(true);
+    if (openPrs.length === 0 && repoName) void fetchOpenPrs();
+  }
+
+  const label = selectedPr
+    ? `#${selectedPr.number} ${selectedPr.title.slice(0, 28)}${selectedPr.title.length > 28 ? "…" : ""}`
+    : "Select a PR…";
+
+  return (
+    <div ref={containerRef} className="relative min-w-[200px]">
+      <button
+        type="button"
+        onClick={handleOpen}
+        disabled={!repoName}
+        className={cn(
+          "flex w-full items-center gap-2 rounded-2xl border px-4 py-3 text-sm transition-colors",
+          selectedPr
+            ? "border-caInfo/40 bg-caInfo/5 text-caInfo"
+            : "border-caBorder bg-caBg text-slate-400 hover:border-caPrimary/40",
+          !repoName && "cursor-not-allowed opacity-40",
+        )}
+      >
+        <GitPullRequest size={14} className="shrink-0" />
+        <span className="flex-1 truncate text-left">{label}</span>
+        {loadingPrs ? (
+          <Loader2 size={13} className="animate-spin" />
+        ) : (
+          <X
+            size={13}
+            className={cn("shrink-0", !selectedPr && "hidden")}
+            onClick={(e) => { e.stopPropagation(); pickPr(null); }}
+          />
+        )}
+      </button>
+
+      {open && (
+        <div className="absolute left-0 top-[calc(100%+6px)] z-50 min-w-[280px] rounded-2xl border border-caBorder bg-caSurface shadow-xl">
+          <p className="border-b border-caBorder px-4 py-2 text-xs font-semibold uppercase tracking-widest text-slate-500">
+            Open Pull Requests
+          </p>
+
+          <div className="max-h-72 overflow-y-auto">
+            {loadingPrs ? (
+              <div className="flex items-center justify-center gap-2 py-8 text-sm text-slate-500">
+                <Loader2 size={16} className="animate-spin" />
+                Loading…
+              </div>
+            ) : openPrs.length === 0 ? (
+              <p className="py-6 text-center text-sm text-slate-500">
+                No open pull requests found.
+              </p>
+            ) : (
+              openPrs.map((pr) => (
+                <button
+                  key={pr.number}
+                  type="button"
+                  onClick={() => { pickPr(pr); setOpen(false); }}
+                  className={cn(
+                    "flex w-full items-start gap-3 px-4 py-3 text-left transition-colors hover:bg-caSurface2",
+                    selectedPr?.number === pr.number && "bg-caInfo/10",
+                  )}
+                >
+                  <span className="mt-0.5 shrink-0 rounded-md border border-caInfo/30 px-1.5 py-0.5 font-mono text-xs text-caInfo">
+                    #{pr.number}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <p className={cn(
+                      "truncate text-sm font-semibold",
+                      selectedPr?.number === pr.number ? "text-caInfo" : "text-white",
+                    )}>
+                      {pr.title}
+                    </p>
+                    <p className="truncate text-xs text-slate-500">
+                      {pr.branch} · {pr.author}
+                    </p>
+                  </div>
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ── Dashboard Page ────────────────────────────────────────────────────────────
 
 export function CicdDashboardPage() {
   const {
-    repoUrl,
     repoName,
     branch,
     pipelineDeclared,
@@ -629,14 +898,31 @@ export function CicdDashboardPage() {
     generatedFiles,
     projectDetection,
     prUrl,
-    setRepoUrl,
+    selectedPr,
+    activeRunId,
+    activeRunUrl,
+    pollingRun,
     setBranch,
     declarePipeline,
     analyzePipeline,
     openPullRequest,
     applyFix,
     resetPipeline,
+    initActiveRepo,
+    pollRunStatus,
   } = useCicdStore();
+
+  const [selectedStep, setSelectedStep] = useState<PipelineStep | null>(null);
+
+  // Restore the last selected repo from PostgreSQL on page load.
+  useEffect(() => { void initActiveRepo(); }, [initActiveRepo]);
+
+  // Poll GitHub Actions run every 5s while a run is active
+  useEffect(() => {
+    if (!activeRunId) return;
+    const id = setInterval(() => { void pollRunStatus(); }, 5000);
+    return () => clearInterval(id);
+  }, [activeRunId, pollRunStatus]);
 
   const busy = connecting || analyzing;
 
@@ -645,6 +931,13 @@ export function CicdDashboardPage() {
 
   return (
     <div className="h-full overflow-auto bg-caBg p-6">
+      {selectedStep && (
+        <StepDetailPanel
+          step={selectedStep}
+          issues={issues}
+          onClose={() => setSelectedStep(null)}
+        />
+      )}
       <div className="mb-6 flex flex-wrap items-start justify-between gap-4">
         <div>
           <p className="flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.2em] text-caPrimary">
@@ -676,23 +969,12 @@ export function CicdDashboardPage() {
             <SectionHeader
               label="Repository"
               title="Connect GitHub repository"
-              description="The developer provides a GitHub repository URL. After that, the dashboard can declare and analyze the pipeline."
+              description="Select a GitHub repository from your account. The selection is saved and restored automatically on each login."
             />
 
             <div className="flex flex-col gap-3 lg:flex-row">
-              {/* Repository URL */}
-              <div className="relative flex-1">
-                <GitBranch
-                  size={18}
-                  className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-500"
-                />
-                <input
-                  value={repoUrl}
-                  onChange={(event) => setRepoUrl(event.target.value)}
-                  placeholder="https://github.com/owner/my-service"
-                  className="w-full rounded-2xl border border-caBorder bg-caBg py-3 pl-11 pr-4 text-sm text-white outline-none transition placeholder:text-slate-600 focus:border-caPrimary"
-                />
-              </div>
+              {/* Repository picker — searchable combobox, persists to PostgreSQL */}
+              <RepoPicker />
 
               {/* Branch selector */}
               <div className="relative w-36 shrink-0">
@@ -708,6 +990,9 @@ export function CicdDashboardPage() {
                 />
               </div>
 
+              {/* PR picker — must select a PR before analyzing */}
+              <PrPicker />
+
               {/* Declare Pipeline */}
               <button
                 onClick={() => void declarePipeline()}
@@ -722,10 +1007,11 @@ export function CicdDashboardPage() {
                 {connecting ? "Connecting…" : "Declare Pipeline"}
               </button>
 
-              {/* Analyze */}
+              {/* Analyze — disabled until a PR is selected */}
               <button
                 onClick={() => void analyzePipeline()}
-                disabled={busy}
+                disabled={busy || !selectedPr}
+                title={!selectedPr ? "Select a pull request first" : undefined}
                 className="flex items-center justify-center gap-2 rounded-2xl border border-caBorder bg-caSurface2 px-5 py-3 text-sm font-black text-white hover:border-caInfo/40 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {analyzing ? (
@@ -737,18 +1023,6 @@ export function CicdDashboardPage() {
               </button>
             </div>
 
-            {/* Detected repo badge */}
-            {repoName ? (
-              <div className="mt-4 flex flex-wrap items-center gap-2 rounded-2xl border border-caBorder bg-caBg p-3 text-xs">
-                <GitBranch size={14} className="text-caInfo" />
-                <span className="text-slate-500">Detected repository:</span>
-                <span className="font-mono font-bold text-caInfo">{repoName}</span>
-                <span className="text-slate-600">·</span>
-                <span className="text-slate-500">branch:</span>
-                <span className="font-mono font-bold text-caPrimary">{branch || "main"}</span>
-              </div>
-            ) : null}
-
             {/* API error box */}
             {apiError ? (
               <div className="mt-4 flex items-start gap-3 rounded-2xl border border-caDanger/30 bg-caDanger/10 p-4 text-sm leading-6 text-caDanger">
@@ -757,8 +1031,28 @@ export function CicdDashboardPage() {
               </div>
             ) : null}
 
+            {/* Active run banner — shown while GitHub Actions is running */}
+            {activeRunId && (
+              <div className="mt-4 flex items-center gap-3 rounded-2xl border border-caPrimary/30 bg-caPrimary/10 p-4 text-sm text-caPrimary">
+                <Loader2 size={14} className="animate-spin shrink-0" />
+                <span className="flex-1">
+                  Pipeline running on GitHub Actions{pollingRun ? " — polling…" : ""}
+                </span>
+                {activeRunUrl && (
+                  <a
+                    href={activeRunUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="shrink-0 rounded-xl border border-caPrimary/40 px-3 py-1 text-xs font-bold hover:bg-caPrimary/20"
+                  >
+                    View on GitHub ↗
+                  </a>
+                )}
+              </div>
+            )}
+
             {/* Action info box */}
-            {lastActionMessage && !apiError ? (
+            {lastActionMessage && !apiError && !activeRunId ? (
               <div className="mt-4 rounded-2xl border border-caInfo/30 bg-caInfo/10 p-4 text-sm leading-6 text-caInfo">
                 {lastActionMessage}
               </div>
@@ -772,7 +1066,14 @@ export function CicdDashboardPage() {
               description="Each step has a score, status, duration and tool. Failed or warning steps generate problems below."
             />
 
-            <PipelineStepChart steps={steps} generatedFiles={generatedFiles} />
+            <PipelineStepChart
+              steps={steps}
+              generatedFiles={generatedFiles}
+              selectedStepId={selectedStep?.id ?? null}
+              onStepClick={(step) =>
+                setSelectedStep((prev) => (prev?.id === step.id ? null : step))
+              }
+            />
           </Card>
 
           {/* Generated files — visible only when all 3 files are ready (or while generating) */}
@@ -833,14 +1134,14 @@ export function CicdDashboardPage() {
 
             <div className="space-y-3">
               <div className="flex items-center justify-between rounded-2xl border border-caBorder bg-caBg p-3 text-xs">
-                <span className="text-slate-500">Repository URL</span>
+                <span className="text-slate-500">Repository</span>
 
                 <span
                   className={
-                    repoUrl ? "font-bold text-caSuccess" : "text-slate-600"
+                    repoName ? "font-bold text-caSuccess" : "text-slate-600"
                   }
                 >
-                  {repoUrl ? "Provided" : "Missing"}
+                  {repoName || "Not selected"}
                 </span>
               </div>
 
