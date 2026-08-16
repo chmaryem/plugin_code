@@ -343,6 +343,70 @@ export class HardeningTreeProvider
     return rows;
   }
 
+  /** Returns a lightweight summary consumed by the unified sidebar WebviewView. */
+  getSummary(): import("../sidebar/SidebarState").HardeningSidebarData {
+    const sessions = this.manager.getAllSessions();
+    const sessionPaths = new Set(sessions.map((s) => s.filePath));
+
+    const candidates: import("../sidebar/SidebarState").HardeningCandidate[] = this.watchInline
+      .getAllFiles()
+      .filter((fp) => !sessionPaths.has(fp))
+      .map((fp) => {
+        const data = this.watchInline.getDataForFile(fp);
+        if (!data || data.issues.length === 0) { return null; }
+
+        const criticalCount = data.issues.filter((i) => i.severity === "critical").length;
+        const highCount     = data.issues.filter((i) => i.severity === "error").length;
+        const warningCount  = data.issues.filter((i) => i.severity === "warning" || i.severity === "info").length;
+        const riskScore     = Math.min(100, criticalCount * 30 + highCount * 15 + warningCount * 5);
+        const fileName      = fp.replace(/\\/g, "/").split("/").pop() ?? fp;
+
+        const session    = this.manager.getSession(fp);
+        const lastScanned = session?.scannedAt ? formatRelativeTime(session.scannedAt) : null;
+        const isStale     = session?.isStale ?? false;
+
+        return {
+          filePath: fp, fileName,
+          issueCount: data.issues.length,
+          criticalCount, highCount, warningCount, riskScore,
+          language: data.language,
+          lastScanned, isStale,
+        };
+      })
+      .filter((x): x is import("../sidebar/SidebarState").HardeningCandidate => x !== null)
+      .sort((a, b) => b.riskScore - a.riskScore || b.criticalCount - a.criticalCount);
+
+    const sessionSummaries: import("../sidebar/SidebarState").HardeningSessionSummary[] = sessions.map((s) => ({
+      filePath:     s.filePath,
+      fileName:     s.filePath.replace(/\\/g, "/").split("/").pop() ?? s.filePath,
+      status:       s.status,
+      scoreBefore:  s.scoreBefore,
+      scoreAfter:   s.scoreCurrent,
+      iteration:    s.iteration,
+      maxIterations: s.maxIterations,
+      progress:     `${s.iteration} / ${s.maxIterations}`,
+      currentIssue: s.currentIssue || undefined,
+      patchCount:   s.patchesStaged,
+      errorMsg:     s.errorMsg,
+      language:     s.language,
+      isStale:      s.isStale,
+    }));
+
+    // Derive lastScanTime from the most recently completed session
+    const lastDone = sessions
+      .filter((s) => s.scannedAt !== null)
+      .sort((a, b) => (b.scannedAt!.getTime()) - (a.scannedAt!.getTime()))[0];
+
+    return {
+      candidates,
+      sessions: sessionSummaries,
+      backendOnline: true,   // overridden by CodeAuditorSidebarProvider.updateHardening()
+      activeFile: null,      // overridden by CodeAuditorSidebarProvider
+      activeFileLang: null,  // overridden by CodeAuditorSidebarProvider
+      lastScanTime: lastDone?.scannedAt ? formatRelativeTime(lastDone.scannedAt) : null,
+    };
+  }
+
   public dispose(): void {
     this._onChange.dispose();
     for (const d of this.disposables) { d.dispose(); }
@@ -353,6 +417,16 @@ export class HardeningTreeProvider
 
 function isCritical(severity: WatchSeverity): boolean {
   return severity === "error" || severity === "critical";
+}
+
+function formatRelativeTime(date: Date): string {
+  const diffMs  = Date.now() - date.getTime();
+  const diffMin = Math.floor(diffMs / 60_000);
+  if (diffMin < 1)  return "just now";
+  if (diffMin < 60) return `${diffMin} min ago`;
+  const diffH = Math.floor(diffMin / 60);
+  if (diffH   < 24) return `${diffH} hr ago`;
+  return `${Math.floor(diffH / 24)} d ago`;
 }
 
 function sessionIcon(status: HardeningStatus): vscode.ThemeIcon {

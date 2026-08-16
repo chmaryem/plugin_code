@@ -27,6 +27,7 @@ import { WatchInlineManager } from "../watch/WatchInlineManager";
 import { NormalizedWatchEvent } from "../watch/WatchEventTypes";
 import { _smartGit, _testTree, flash } from "./shared";
 import type { RegisterCommandsOptions } from "./index";
+import { CodeAuditorSidebarProvider } from "../sidebar/CodeAuditorSidebarProvider";
 
 // ─── Conversion d'événement → AnalysisResult (legacy) ────────────────────────
 
@@ -172,6 +173,12 @@ export function createAndWireWatchController(
     const pattern  = String(raw.pattern  ?? "").trim();
     if (!language || !pattern) return;
     p.options.notifProvider?.pushKb(language, pattern, Number(raw.count ?? 0));
+    CodeAuditorSidebarProvider.instance?.addKbSuggestion({
+      language,
+      pattern,
+      severity: String(raw.severity ?? "MEDIUM"),
+      preview:  String(raw.rule_md   ?? ""),
+    });
   };
 
   // ── Connect/disconnect → barre d'état inline ─────────────────────────────
@@ -208,7 +215,7 @@ export function createAndWireWatchController(
       watchController,
     );
 
-    // test_gap → Tests panel + CodeLens inline signal (no notification card)
+    // test_gap → Tests panel + CodeLens inline + carte de notification urgente
     if (event.type === "test_gap") {
       const raw = event.raw as Record<string, unknown>;
       const recommendation = String(
@@ -222,6 +229,7 @@ export function createAndWireWatchController(
           language: String(raw.language ?? "python"),
         });
         p.watchInlineManager?.setTestGap(event.filePath, recommendation);
+        p.options.notifProvider?.pushTestGap(event.filePath, recommendation);
       }
     }
 
@@ -262,6 +270,18 @@ export function createAndWireWatchController(
           impactDiagnostics.set(uri, [diag]);
         } catch { /* invalid path */ }
       }
+
+      // Sidebar dashboard (Overview cards + Issues banner)
+      if (impacted.length > 0) {
+        const srcAbs = event.filePath || srcFile;
+        CodeAuditorSidebarProvider.instance?.setImpact(srcAbs, impacted, String(risk), explain);
+      }
+
+      // Carte de notification urgente : seulement pour les impacts à risque.
+      if ((risk === "high" || risk === "medium") && impacted.length > 0) {
+        const srcAbs = event.filePath || srcFile;
+        p.options.notifProvider?.pushImpact(srcAbs, impacted[0], String(risk));
+      }
     }
 
     // Clear the impact entry when a fresh analysis arrives for the same file.
@@ -270,6 +290,7 @@ export function createAndWireWatchController(
       event.filePath
     ) {
       try { impactDiagnostics.delete(vscode.Uri.file(event.filePath)); } catch { /**/ }
+      CodeAuditorSidebarProvider.instance?.clearImpact(event.filePath);
       // If source changed and tests were generated, mark them as potentially stale.
       _testTree?.markSourceChanged(event.filePath);
     }

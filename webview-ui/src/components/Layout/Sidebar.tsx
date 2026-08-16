@@ -5,9 +5,7 @@ import {
   Eye,
   GitBranch,
   History,
-  Lightbulb,
   Rocket,
-  TestTube2,
   Zap,
 } from "lucide-react";
 import { useUiStore, type AppPage } from "../../store/uiStore";
@@ -29,8 +27,6 @@ const NAV_ITEMS: NavItemDef[] = [
   { page: "cicd",       label: "CI/CD",      description: "Pipeline intelligence", icon: Rocket },
   { page: "git",        label: "Smart Git",  description: "Commit risk",           icon: GitBranch },
   { page: "watch",      label: "Watch",      description: "Real-time analysis",    icon: Eye,       external: true },
-  { page: "tests",      label: "Tests",      description: "Generation",            icon: TestTube2, soon: true },
-  { page: "proactive",  label: "Proactive",  description: "Suggestions",           icon: Lightbulb, soon: true },
   { page: "history",    label: "History",    description: "Memory",                icon: History },
 ];
 

@@ -1,5 +1,5 @@
-import { Bot, GitPullRequest, Wrench, Zap, ChevronRight } from "lucide-react";
-import type { HistoryEvent } from "../../../api/historyApi";
+import { Bot, GitPullRequest, Wrench, Zap, ChevronRight, GitBranch, MessagesSquare } from "lucide-react";
+import type { HistoryEvent, SourceMeta } from "../../../api/historyApi";
 
 interface Props {
   event: HistoryEvent;
@@ -50,6 +50,17 @@ const STATUS_BADGE: Record<string, string> = {
   pending:   "bg-amber-500/10 text-amber-400",
 };
 
+const OUTCOME_BADGE: Record<string, string> = {
+  success: "bg-emerald-500/10 text-emerald-400",
+  failure: "bg-rose-500/10 text-rose-400",
+};
+
+const VERDICT_BADGE: Record<string, string> = {
+  APPROVED:      "bg-emerald-500/10 text-emerald-400",
+  BLOCKED:       "bg-rose-500/10 text-rose-400",
+  NEEDS_CHANGES: "bg-amber-500/10 text-amber-400",
+};
+
 function relativeTime(iso: string): string {
   const diff = Date.now() - new Date(iso).getTime();
   const mins = Math.floor(diff / 60000);
@@ -58,6 +69,68 @@ function relativeTime(iso: string): string {
   const hours = Math.floor(mins / 60);
   if (hours < 24) return `${hours}h ago`;
   return `${Math.floor(hours / 24)}d ago`;
+}
+
+/** Source-specific signal rendered inline under the title. */
+function SourceMetaRow({ meta }: { meta: SourceMeta }) {
+  const chips: React.ReactNode[] = [];
+
+  if (meta.kind === "cicd") {
+    if (meta.outcome) {
+      chips.push(
+        <span key="outcome" className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${OUTCOME_BADGE[meta.outcome] ?? "bg-slate-700/50 text-slate-300"}`}>
+          {meta.outcome}
+        </span>,
+      );
+    }
+    if (meta.stage_failed) {
+      chips.push(
+        <span key="stage" className="text-[11px] text-slate-500">
+          stage <span className="text-slate-300">{meta.stage_failed}</span>
+        </span>,
+      );
+    }
+  } else if (meta.kind === "smart_git") {
+    if (meta.verdict) {
+      chips.push(
+        <span key="verdict" className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${VERDICT_BADGE[meta.verdict] ?? "bg-slate-700/50 text-slate-300"}`}>
+          {meta.verdict.replace(/_/g, " ")}
+        </span>,
+      );
+    }
+    if (meta.total_score !== null && meta.total_score !== undefined) {
+      chips.push(
+        <span key="score" className="text-[11px] text-slate-500">
+          <span className="font-semibold text-slate-300">{meta.total_score}</span>/100
+        </span>,
+      );
+    }
+    if (meta.branch) {
+      chips.push(
+        <span key="branch" className="flex items-center gap-1 text-[11px] text-slate-500">
+          <GitBranch size={10} />
+          <span className="truncate text-slate-300">{meta.branch}</span>
+        </span>,
+      );
+    }
+  } else if (meta.kind === "chat") {
+    if (meta.turn_count) {
+      chips.push(
+        <span key="turns" className="flex items-center gap-1 text-[11px] text-slate-500">
+          <MessagesSquare size={10} />
+          {meta.turn_count} turn{meta.turn_count === 1 ? "" : "s"}
+        </span>,
+      );
+    }
+    if (meta.intent) {
+      chips.push(
+        <span key="intent" className="truncate text-[11px] text-slate-500">{meta.intent}</span>,
+      );
+    }
+  }
+
+  if (chips.length === 0) return null;
+  return <div className="mt-1.5 flex flex-wrap items-center gap-2">{chips}</div>;
 }
 
 export function HistoryTimelineItem({ event, isSelected, onClick }: Props) {
@@ -115,6 +188,8 @@ export function HistoryTimelineItem({ event, isSelected, onClick }: Props) {
               {event.summary}
             </p>
           )}
+
+          {event.source_meta && <SourceMetaRow meta={event.source_meta} />}
         </div>
 
         {/* Chevron */}

@@ -1,9 +1,12 @@
-import { Bot, GitPullRequest, Wrench, Zap, AlertTriangle, Clock, TrendingUp } from "lucide-react";
+import { Bot, GitPullRequest, Zap, AlertTriangle, Clock, TrendingUp } from "lucide-react";
 import type { HistorySummary } from "../../../api/historyApi";
+import type { CardFilter, HistoryFilters } from "../../../store/historyStore";
 
 interface Props {
   summary: HistorySummary;
   loading: boolean;
+  filters: HistoryFilters;
+  onCardClick: (card: CardFilter) => void;
 }
 
 interface CardProps {
@@ -13,6 +16,8 @@ interface CardProps {
   color: string;
   loading: boolean;
   delta?: number;
+  active?: boolean;
+  onClick?: () => void;
 }
 
 function DeltaBadge({ delta }: { delta: number }) {
@@ -25,9 +30,20 @@ function DeltaBadge({ delta }: { delta: number }) {
   );
 }
 
-function Card({ icon, label, value, color, loading, delta }: CardProps) {
+function Card({ icon, label, value, color, loading, delta, active, onClick }: CardProps) {
+  const interactive = !!onClick;
   return (
-    <div className="flex items-center gap-3 rounded-2xl border border-caBorder bg-caSurface p-4 transition hover:border-caBorder/80">
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={!interactive}
+      aria-pressed={interactive ? !!active : undefined}
+      className={`flex items-center gap-3 rounded-2xl border bg-caSurface p-4 text-left transition ${
+        active
+          ? "border-caPrimary/60 bg-caPrimary/8"
+          : "border-caBorder hover:border-caBorder/80"
+      } ${interactive ? "cursor-pointer hover:bg-caSurface2/40" : "cursor-default"}`}
+    >
       <div className={`grid h-9 w-9 shrink-0 place-items-center rounded-xl ${color}`}>
         {icon}
       </div>
@@ -42,7 +58,7 @@ function Card({ icon, label, value, color, loading, delta }: CardProps) {
           </div>
         )}
       </div>
-    </div>
+    </button>
   );
 }
 
@@ -57,9 +73,9 @@ function relativeTime(iso: string | null): string {
   return `${Math.floor(hours / 24)}d ago`;
 }
 
-export function HistoryStatsCards({ summary, loading }: Props) {
+export function HistoryStatsCards({ summary, loading, filters, onCardClick }: Props) {
   return (
-    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
       <Card
         icon={<Bot size={16} className="text-violet-400" />}
         label="Conversations"
@@ -67,6 +83,8 @@ export function HistoryStatsCards({ summary, loading }: Props) {
         color="bg-violet-500/10"
         loading={loading}
         delta={summary.conversations_this_week}
+        active={filters.module === "chat"}
+        onClick={() => onCardClick("chat")}
       />
       <Card
         icon={<Zap size={16} className="text-amber-400" />}
@@ -75,6 +93,8 @@ export function HistoryStatsCards({ summary, loading }: Props) {
         color="bg-amber-500/10"
         loading={loading}
         delta={summary.cicd_this_week}
+        active={filters.module === "cicd"}
+        onClick={() => onCardClick("cicd")}
       />
       <Card
         icon={<GitPullRequest size={16} className="text-sky-400" />}
@@ -83,14 +103,8 @@ export function HistoryStatsCards({ summary, loading }: Props) {
         color="bg-sky-500/10"
         loading={loading}
         delta={summary.git_reviews_this_week}
-      />
-      <Card
-        icon={<Wrench size={16} className="text-emerald-400" />}
-        label="Fixes Applied"
-        value={summary.fixes_count}
-        color="bg-emerald-500/10"
-        loading={loading}
-        delta={summary.fixes_this_week}
+        active={filters.module === "smart_git"}
+        onClick={() => onCardClick("smart_git")}
       />
       <Card
         icon={<AlertTriangle size={16} className="text-rose-400" />}
@@ -98,6 +112,8 @@ export function HistoryStatsCards({ summary, loading }: Props) {
         value={summary.open_issues_count}
         color="bg-rose-500/10"
         loading={loading}
+        active={filters.status === "failed"}
+        onClick={() => onCardClick("open_issues")}
       />
       <Card
         icon={<Clock size={16} className="text-slate-400" />}

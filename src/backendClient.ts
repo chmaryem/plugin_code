@@ -14,10 +14,9 @@ export interface IssueDiagnostic {
   source: string;
   code_snippet: string;
   suggestion: string | null;
-  // Phase B — per-issue intelligence provenance (optional, populated from Watch/backend)
-  confidence?: number;    // 0–1 LLM certainty for this specific finding
-  kg_matched?: boolean;   // true when a KG/KB pattern matched
-  rag_docs?: number;      // RAG documents used for this specific issue
+  confidence?: number;    
+  kg_matched?: boolean; 
+  rag_docs?: number;    
 }
 
 export interface FixSuggestion {
@@ -38,10 +37,9 @@ export interface AnalysisResult {
   elapsed_seconds: number;
   rag_docs_used: number;
   raw_analysis: string;
-  // Phase B — file-level intelligence provenance (optional)
-  strategy_reason?: string;       // why this analysis strategy was selected
-  impacted_files?: string[];      // downstream files that depend on this one
-  related_test_files?: string[];  // test files that cover this file
+  strategy_reason?: string;    
+  impacted_files?: string[];     
+  related_test_files?: string[]; 
 }
 
 export interface ServerStats {
@@ -81,6 +79,23 @@ export interface LatestWatchEventsResponse {
   file_path?: string;
   timestamp?: number;
   events: unknown[];
+}
+
+export interface TestGapFileResult {
+  file_path: string;
+  language: string;
+  has_test: boolean;
+  test_file: string | null;
+  coverage_ratio: number;
+  untested_entities: string[];
+  tested_entities: string[];
+  framework: string | null;
+  reason: string;
+}
+
+export interface ScanProjectTestsResponse {
+  project_path: string;
+  files: TestGapFileResult[];
 }
 
 
@@ -134,6 +149,12 @@ export interface EditorChatContext {
   language?: string;
 }
 
+export interface TestCaseResultDTO {
+  name:   string;
+  status: string;               // "pass" | "fail" | "skip"
+  error?: string | null;
+}
+
 export interface GenerateTestsResponse {
   test_file: string;
   test_code: string;
@@ -142,12 +163,10 @@ export interface GenerateTestsResponse {
   validated: boolean;
   incremental: boolean;
   error: string;
-  /** True si les tests ont été exécutés et passent (null si write=false). */
   run_success: boolean | null;
-  /** Résumé de l'erreur d'exécution si run_success=false. */
   run_error_summary: string | null;
-  /** True si le résultat provient du cache Redis (génération LLM évitée). */
   cached: boolean;
+  test_results?: TestCaseResultDTO[];
 }
 
 export interface RunTestsResponse {
@@ -156,6 +175,7 @@ export interface RunTestsResponse {
   run_error_summary: string | null;
   duration_seconds: number;
   error: string;
+  test_results?: TestCaseResultDTO[];
 }
 
 export interface ApplyPatchRequest {
@@ -166,7 +186,7 @@ export interface ApplyPatchRequest {
   dry_run?: boolean;
 }
 
-/** Unified SmartGitGraph response (mirrors GitResponse in api/git_router.py). */
+
 export interface GitResponse {
   response: string;
   intent: string;
@@ -188,9 +208,8 @@ export interface GitResponse {
   errors: string[];
 }
 
-/** Verdict agrégé de préparation au commit (POST /git/commit-readiness). */
 export interface CommitReadinessCheck {
-  id:       string;   // secrets | conflicts | lint | impact | session
+  id:       string; 
   state:    "ok" | "warn" | "error" | "skipped";
   summary:  string;
   blocking: boolean;
@@ -291,6 +310,13 @@ export class BackendClient {
     });
   }
 
+  async scanProjectTests(projectPath: string, maxFiles: number = 500): Promise<ScanProjectTestsResponse> {
+    return this.post<ScanProjectTestsResponse>("/tests/scan-project", {
+      project_path: projectPath,
+      max_files: maxFiles,
+    });
+  }
+
   async startWatch(projectPath: string): Promise<WatchStartResponse> {
     return this.post<WatchStartResponse>("/watch/start", {
       project_path: projectPath,
@@ -361,7 +387,7 @@ export class BackendClient {
     });
   }
 
-  /** F5 — aggregate commit readiness (secrets+conflicts+lint+impact → verdict). */
+
   async commitReadiness(
     projectPath: string,
     commitMessage = "",
@@ -371,9 +397,6 @@ export class BackendClient {
       commit_message: commitMessage,
     });
   }
-
-  // PR/GitHub Smart Git functions (review, readiness, description, cross-PR) live
-  // in the dashboard's cloud surface, not in this local-only extension client.
 
   async generateTests(
     filePath: string,
@@ -389,7 +412,7 @@ export class BackendClient {
     });
   }
 
-  /** Execute an existing test file without regenerating (POST /run-tests). */
+
   async runTests(
     testFile: string,
     projectPath: string = "",
@@ -402,6 +425,19 @@ export class BackendClient {
     });
   }
 
+  async gitHookStatus(projectPath: string): Promise<{ installed: boolean }> {
+    const params = new URLSearchParams({ project_path: projectPath });
+    return this.get<{ installed: boolean }>(`/api/git/hook/status?${params}`);
+  }
+
+  async installGitHook(projectPath: string): Promise<{ success: boolean; message: string }> {
+    return this.post("/api/git/hook/install", { project_path: projectPath });
+  }
+
+  async uninstallGitHook(projectPath: string): Promise<{ success: boolean; message: string }> {
+    return this.post("/api/git/hook/uninstall", { project_path: projectPath });
+  }
+
   /** Approve a learned KB rule suggested by the watch (pending → active KB). */
   async approveKbRule(language: string, pattern: string): Promise<unknown> {
     return this.post("/api/kb/approve", { language, pattern });
@@ -410,6 +446,66 @@ export class BackendClient {
   /** Reject a learned KB rule suggested by the watch (discard the pending rule). */
   async rejectKbRule(language: string, pattern: string): Promise<unknown> {
     return this.post("/api/kb/reject", { language, pattern });
+  }
+
+  // ── Issue Actions — apply lifecycle + history ──────────────────────────────
+
+  /** Capture file content BEFORE apply. Must be called before WorkspaceEdit. */
+  async createPatchSnapshot(payload: {
+    issue_id:       string;
+    patch_id:       string;
+    file_path:      string;
+    content_before: string;
+    workspace_id?:  string;
+  }): Promise<{ id: string; patch_id: string }> {
+    return this.post("/api/issue-actions/snapshot", payload);
+  }
+
+  /** Fill content_after once WorkspaceEdit has succeeded. */
+  async fillSnapshotAfter(patchId: string, contentAfter: string): Promise<void> {
+    await this.post(`/api/issue-actions/snapshot/${patchId}/after`, { content_after: contentAfter });
+  }
+
+  /** Append an action event to the issue timeline in PostgreSQL. */
+  async recordIssueAction(payload: {
+    issue_id:                 string;
+    file_path:                string;
+    action:                   string;
+    patch_id?:                string;
+    previous_status?:         string;
+    next_status?:             string;
+    file_version_before_hash?: string;
+    patch_summary?:           string;
+    workspace_id?:            string;
+    metadata?:                Record<string, unknown>;
+  }): Promise<void> {
+    await this.post("/api/issue-actions/event", payload);
+  }
+
+  /** Re-scan the file and verify whether the issue still exists. */
+  async verifyIssueFix(payload: {
+    issue_id:     string;
+    file_path:    string;
+    patch_id:     string;
+    project_path: string;
+    workspace_id?: string;
+  }): Promise<{ status: "fixed" | "open" | "failed"; issues: unknown[]; error: string | null }> {
+    return this.post("/api/issue-actions/verify", payload);
+  }
+
+  /** Restore the file to its pre-patch state using the stored snapshot. */
+  async undoIssuePatch(patchId: string): Promise<{ status: string; message: string }> {
+    return this.post(`/api/issue-actions/undo/${patchId}`, {});
+  }
+
+  /** Return the chronological action timeline for a single issue. */
+  async getIssueHistory(issueId: string): Promise<{ events: Array<Record<string, unknown>> }> {
+    return this.get(`/api/issue-actions/history/${encodeURIComponent(issueId)}`);
+  }
+
+  /** List all KB rules staged for human approval (pending/ directories). */
+  async listKbPending(): Promise<{ rules: Array<{ pattern: string; language: string; severity: string; preview: string }> }> {
+    return this.get<{ rules: Array<{ pattern: string; language: string; severity: string; preview: string }> }>("/api/kb/pending");
   }
 
   async getStats(): Promise<ServerStats> {
@@ -652,14 +748,6 @@ export class BackendClient {
       }
     }
   }
-
-  // ── Agentic hardening SSE endpoints ──────────────────────────────────────────
-
-  /**
-   * Start an agentic hardening session.
-   * Returns a cancel function — call it to abort the SSE stream.
-   * Events are dispatched to `onEvent` as parsed JSON objects.
-   */
   async hardenStart(
     req: {
       file_path:      string;
@@ -674,22 +762,12 @@ export class BackendClient {
   ): Promise<() => void> {
     return this.streamHarden("/api/harden/start", req, onEvent);
   }
-
-  /**
-   * Resume a paused hardening session after developer decision.
-   * Returns a cancel function.
-   */
   async hardenContinue(
     req: { session_id: string; decision: "keep" | "reject" | "skip" },
     onEvent: (event: Record<string, unknown>) => void
   ): Promise<() => void> {
     return this.streamHarden("/api/harden/continue", req, onEvent);
   }
-
-  /**
-   * Generic SSE streamer for hardening endpoints.
-   * Parses `data: {...}\n\n` lines and dispatches to onEvent.
-   */
   private async streamHarden(
     path:    string,
     body:    Record<string, unknown>,

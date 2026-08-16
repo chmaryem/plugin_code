@@ -8,33 +8,24 @@ import { SettingsStatusBadges } from "./components/SettingsStatusBadges";
 import { SettingsSearch } from "./components/SettingsSearch";
 import { OverviewSettings } from "./sections/OverviewSettings";
 import { AISettingsSection } from "./sections/AISettings";
-import { GitHubGitSettings } from "./sections/GitHubGitSettings";
-import { CICDSettingsSection } from "./sections/CICDSettings";
-import { StorageSettings } from "./sections/StorageSettings";
+import { GitCICDSettings } from "./sections/GitCICDSettings";
 import { SecuritySettingsSection } from "./sections/SecuritySettings";
 import { UIPreferencesSettings } from "./sections/UIPreferencesSettings";
-import { AdvancedSettings } from "./sections/AdvancedSettings";
 
 const SECTION_COMPONENTS: Record<SettingsSection, React.ComponentType> = {
   overview: OverviewSettings,
   ai:       AISettingsSection,
-  git:      GitHubGitSettings,
-  cicd:     CICDSettingsSection,
-  storage:  StorageSettings,
+  git:      GitCICDSettings,
   security: SecuritySettingsSection,
   ui:       UIPreferencesSettings,
-  advanced: AdvancedSettings,
 };
 
 const SECTION_LABELS: Record<SettingsSection, string> = {
   overview: "Overview",
   ai:       "AI Behavior",
-  git:      "GitHub & Git",
-  cicd:     "CI/CD",
-  storage:  "Storage",
+  git:      "GitHub & CI/CD",
   security: "Security",
   ui:       "UI Preferences",
-  advanced: "Advanced",
 };
 
 export function SettingsPage() {
@@ -52,9 +43,13 @@ export function SettingsPage() {
   useEffect(() => {
     loadSettings();
     loadStatus();
+    // Reset stale persisted sections (cicd/storage/advanced were merged away).
+    if (!(activeSection in SECTION_COMPONENTS)) {
+      setActiveSection("overview");
+    }
   }, []);
 
-  const ActiveSection = SECTION_COMPONENTS[activeSection];
+  const ActiveSection = SECTION_COMPONENTS[activeSection] ?? OverviewSettings;
   const activeRepo = status?.active_repo ?? settings?.git?.active_repo;
 
   return (

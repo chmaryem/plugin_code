@@ -324,11 +324,25 @@ export class TestsTreeProvider implements vscode.TreeDataProvider<TestTreeNode>,
     new vscode.EventEmitter<TestTreeNode | undefined>();
   readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
 
-  /** filePath → state for every tracked source file */
+  /** normalized-filePath → state for every tracked source file */
   private readonly _files = new Map<string, TestFileState>();
 
   /** Active editor context shown in the empty-state welcome nodes. */
   private _activeFile?: { name: string; language: string; filePath: string };
+
+  /**
+   * Canonical Map key for a file path. The same physical file reaches this
+   * provider through several callers that normalise paths differently — the
+   * full-project scan returns backend (Python) paths, Watch events carry
+   * VS Code paths, generation uses the editor path. On Windows these differ by
+   * drive-letter case and separator direction, which used to create duplicate
+   * rows for one file. Keying every Map operation on this normalized form
+   * collapses them to a single entry (the stored state keeps the original
+   * path for display).
+   */
+  private _key(filePath: string): string {
+    return filePath.replace(/\\/g, "/").toLowerCase();
+  }
 
   // ── Public API ─────────────────────────────────────────────────────────────
 
@@ -350,8 +364,8 @@ export class TestsTreeProvider implements vscode.TreeDataProvider<TestTreeNode>,
 
   /** Mark a file as "generating" — shows spinner immediately while LLM runs. */
   markGenerating(filePath: string, language: string): void {
-    const prev = this._files.get(filePath);
-    this._files.set(filePath, {
+    const prev = this._files.get(this._key(filePath));
+    this._files.set(this._key(filePath), {
       // Carry over existing state so the row doesn't flash blank
       ...(prev ?? {
         functions:   [],
@@ -379,38 +393,58 @@ export class TestsTreeProvider implements vscode.TreeDataProvider<TestTreeNode>,
     testFilePath: string,
     result:       GenerateTestsResponse,
   ): void {
-    const functions = parseTestFunctions(result.test_code ?? "");
+    const parsedNames = parseTestFunctions(result.test_code ?? "");
 
-    // If tests ran, mark all as passing or all as failing based on run_success.
-    // When we have more granular data in the future (per-test results), replace here.
-    const caseStatus: TestCaseResult["status"] =
-      result.run_success === true  ? "pass"
-      : result.run_success === false ? "fail"
-      : "pending";
+    // Prefer real per-test results from the backend (pytest -v). Fall back to the
+    // all-or-nothing run_success boolean when they're absent (jest/java, collection
+    // error, or write=false where nothing ran).
+    const perTest = result.test_results ?? [];
 
-    const fnResults: TestCaseResult[] = functions.map((name) => ({
-      name,
-      status: caseStatus,
-      error: caseStatus === "fail" ? (result.run_error_summary ?? undefined) : undefined,
-    }));
+    let fnResults: TestCaseResult[];
+    let passCount: number;
+    let failCount: number;
 
-    const passCount = caseStatus === "pass" ? functions.length : 0;
-    const failCount = caseStatus === "fail" ? functions.length : 0;
+    if (perTest.length > 0) {
+      const mapStatus = (s: string): TestCaseResult["status"] =>
+        s === "pass" ? "pass" : s === "skip" ? "pending" : "fail";
+      fnResults = perTest.map((t) => ({
+        name:   t.name,
+        status: mapStatus(t.status),
+        error:  t.status === "fail" ? (t.error ?? undefined) : undefined,
+      }));
+      passCount = fnResults.filter((f) => f.status === "pass").length;
+      failCount = fnResults.filter((f) => f.status === "fail").length;
+    } else {
+      const caseStatus: TestCaseResult["status"] =
+        result.run_success === true  ? "pass"
+        : result.run_success === false ? "fail"
+        : "pending";
+      fnResults = parsedNames.map((name) => ({
+        name,
+        status: caseStatus,
+        error: caseStatus === "fail" ? (result.run_error_summary ?? undefined) : undefined,
+      }));
+      passCount = caseStatus === "pass" ? parsedNames.length : 0;
+      failCount = caseStatus === "fail" ? parsedNames.length : 0;
+    }
+
+    const totalCount = fnResults.length || parsedNames.length;
 
     const status: TestFileState["status"] =
       result.error             ? "error"
+      : failCount > 0                ? "run_fail"
       : result.run_success === true  ? "run_pass"
       : result.run_success === false ? "run_fail"
       : "generated";
 
-    this._files.set(filePath, {
+    this._files.set(this._key(filePath), {
       filePath,
       language,
       testFilePath,
       framework:       result.framework || undefined,
       status,
       functions:       fnResults,
-      totalCount:      functions.length,
+      totalCount,
       passCount,
       failCount,
       runSuccess:      result.run_success,
@@ -437,7 +471,7 @@ export class TestsTreeProvider implements vscode.TreeDataProvider<TestTreeNode>,
     // Never add a test file itself to the panel as a "source needing tests"
     if (isTestFilePath(filePath)) return;
 
-    const existing = this._files.get(filePath);
+    const existing = this._files.get(this._key(filePath));
     if (
       existing?.status === "run_pass" ||
       existing?.status === "run_fail" ||
@@ -445,7 +479,7 @@ export class TestsTreeProvider implements vscode.TreeDataProvider<TestTreeNode>,
     ) {
       return; // Don't overwrite a generation result or run result with a stale Watch gap signal
     }
-    this._files.set(filePath, {
+    this._files.set(this._key(filePath), {
       ...(existing ?? {
         functions:   [],
         totalCount:  0,
@@ -478,10 +512,10 @@ export class TestsTreeProvider implements vscode.TreeDataProvider<TestTreeNode>,
     testFilePath: string,
     testCode: string,
   ): void {
-    if (this._files.has(filePath)) return; // already tracked
+    if (this._files.has(this._key(filePath))) return; // already tracked
     const functions = parseTestFunctions(testCode);
     const fnResults = functions.map(name => ({ name, status: "pending" as const }));
-    this._files.set(filePath, {
+    this._files.set(this._key(filePath), {
       filePath,
       language,
       testFilePath,
@@ -507,9 +541,9 @@ export class TestsTreeProvider implements vscode.TreeDataProvider<TestTreeNode>,
    * so the developer knows to re-run or add missing tests.
    */
   markSourceChanged(filePath: string): void {
-    const existing = this._files.get(filePath);
+    const existing = this._files.get(this._key(filePath));
     if (!existing || existing.status !== "generated") return;
-    this._files.set(filePath, {
+    this._files.set(this._key(filePath), {
       ...existing,
       status:            "gap",
       gapRecommendation: `Source changed — tests may be stale · ${existing.totalCount} test${existing.totalCount !== 1 ? "s" : ""} previously generated`,
@@ -547,7 +581,7 @@ export class TestsTreeProvider implements vscode.TreeDataProvider<TestTreeNode>,
 
   /** Remove a single file from the panel (right-click → Remove). */
   removeFile(filePath: string): void {
-    this._files.delete(filePath);
+    this._files.delete(this._key(filePath));
     this._onDidChangeTreeData.fire(undefined);
   }
 
@@ -563,7 +597,20 @@ export class TestsTreeProvider implements vscode.TreeDataProvider<TestTreeNode>,
   get filesWithGaps():    number { return [...this._files.values()].filter(s => s.status === "gap").length; }
 
   getStateForFile(filePath: string): TestFileState | undefined {
-    return this._files.get(filePath);
+    return this._files.get(this._key(filePath));
+  }
+
+  /** Serialise all test file states to plain JSON for CockpitViewProvider. */
+  getSerializedState(): TestFileState[] {
+    const PRIORITY: Record<string, number> = {
+      run_fail: 0, error: 1, gap: 2, generating: 3, generated: 4, run_pass: 5,
+    };
+    return [...this._files.values()].sort((a, b) => {
+      const pa = PRIORITY[a.status] ?? 6;
+      const pb = PRIORITY[b.status] ?? 6;
+      if (pa !== pb) return pa - pb;
+      return a.filePath.localeCompare(b.filePath);
+    });
   }
 
   // ── TreeDataProvider ───────────────────────────────────────────────────────
@@ -874,6 +921,37 @@ export class TestsTreeProvider implements vscode.TreeDataProvider<TestTreeNode>,
     }
 
     return children;
+  }
+
+  /** Returns a lightweight summary consumed by the unified sidebar WebviewView. */
+  getSummary(): import("./sidebar/SidebarState").TestsSidebarData {
+    const files: import("./sidebar/SidebarState").TestSidebarFile[] = [];
+    for (const state of this._files.values()) {
+      files.push({
+        filePath:          state.filePath,
+        fileName:          state.filePath.split(/[/\\]/).pop() ?? state.filePath,
+        language:          state.language,
+        framework:         state.framework,
+        status:            state.status,
+        testCount:         state.totalCount,
+        passCount:         state.passCount,
+        failCount:         state.failCount,
+        coverage:          undefined,
+        testFilePath:      state.testFilePath,
+        functions:         state.functions,
+        runErrorSummary:   state.runErrorSummary ?? undefined,
+        gapRecommendation: state.gapRecommendation,
+        cached:            state.cached,
+        validated:         state.validated,
+        incremental:       state.incremental,
+        ragDocsUsed:       state.ragDocsUsed,
+      });
+    }
+    files.sort((a, b) => {
+      const rank = (s: string) => s === "run_fail" ? 0 : s === "gap" ? 1 : s === "generating" ? 2 : s === "run_pass" ? 3 : 4;
+      return rank(a.status) - rank(b.status);
+    });
+    return { files };
   }
 
   dispose(): void {

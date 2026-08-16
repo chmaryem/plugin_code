@@ -22,6 +22,30 @@ import {
   isTestFile, resolveLanguage,
 } from "./shared";
 
+// ─── Helper : résoudre le vrai fichier source actif ──────────────────────────
+
+/**
+ * Retourne le fichier source pour lequel générer des tests.
+ *
+ * Si un chemin explicite est fourni (bouton par-fichier du panneau), on le
+ * garde tel quel. Sinon on inspecte l'éditeur actif — mais on IGNORE les diffs,
+ * previews et documents `untitled:` (ex: la fenêtre « Tests generated — … »),
+ * car leur URI n'est pas un vrai fichier sur disque. Dans ce cas on retombe sur
+ * le premier fichier source réel visible. Cela évite que le popup
+ * « Add missing / Regenerate » soit sauté quand un diff est au premier plan.
+ */
+function resolveActiveSourceFile(explicit?: string): string | undefined {
+  if (explicit) return explicit;
+  const ed = vscode.window.activeTextEditor;
+  if (ed && ed.document.uri.scheme === "file" && !isTestFile(ed.document.uri.fsPath)) {
+    return ed.document.uri.fsPath;
+  }
+  const visible = vscode.window.visibleTextEditors.find(
+    (e) => e.document.uri.scheme === "file" && !isTestFile(e.document.uri.fsPath),
+  );
+  return visible?.document.uri.fsPath;
+}
+
 // ─── Helper : inférer le chemin du fichier de tests ──────────────────────────
 
 export function inferTestFilePath(filePath: string, language: string): string {
@@ -220,8 +244,8 @@ export function registerTestCommands(
     vscode.commands.registerCommand(
       "codeAuditor.generateTests",
       async (filePath?: string) => {
-        const targetFile = filePath ?? vscode.window.activeTextEditor?.document.uri.fsPath;
-        if (!targetFile) { flash("$(info) Open a file to generate tests."); return; }
+        const targetFile = resolveActiveSourceFile(filePath);
+        if (!targetFile) { flash("$(info) Open a source file to generate tests."); return; }
         if (isTestFile(targetFile)) {
           flash("$(info) This is already a test file — open the source file to generate tests.");
           return;
@@ -240,8 +264,8 @@ export function registerTestCommands(
     vscode.commands.registerCommand(
       "codeAuditor.generateTestsForFile",
       async (filePath?: string) => {
-        const targetFile = filePath ?? vscode.window.activeTextEditor?.document.uri.fsPath;
-        if (!targetFile) { flash("$(info) No target file for test generation."); return; }
+        const targetFile = resolveActiveSourceFile(filePath);
+        if (!targetFile) { flash("$(info) No target source file for test generation."); return; }
         if (isTestFile(targetFile)) {
           flash("$(info) This is already a test file — open the source file to generate tests.");
           return;
@@ -386,6 +410,7 @@ export function registerTestCommands(
                 run_success:       result.run_success,
                 run_error_summary: result.run_error_summary ?? null,
                 cached:            false,
+                test_results:      result.test_results,
               });
 
               if (result.run_success) {

@@ -1,8 +1,6 @@
 (function () {
   "use strict";
   const vscode = acquireVsCodeApi();
-
-  // ── DOM refs ───────────────────────────────────────────────────────────────
   const messagesEl   = document.getElementById("messages");
   const emptyStateEl = document.getElementById("empty-state");
   const emptyHintEl  = document.getElementById("empty-file-hint");
@@ -19,38 +17,36 @@
   const btnSessions  = document.getElementById("btn-sessions");
   const composer     = document.querySelector(".composer");
   const root         = document.querySelector(".chat-root");
-
-  // Sessions drawer refs
   const drawerEl      = document.getElementById("sessions-drawer");
   const backdropEl    = document.getElementById("drawer-backdrop");
   const drawerList    = document.getElementById("sessions-list");
   const drawerSearch  = document.getElementById("sessions-search");
   const btnCloseDrawer = document.getElementById("btn-close-drawer");
   const btnDrawerNew   = document.getElementById("btn-drawer-new");
-
-  // ── Streaming state ────────────────────────────────────────────────────────
   let currentAssistantEl      = null;
   let currentAssistantContent = null;
   let currentAssistantText    = "";
   let currentGeneratedCode    = "";
+  // True once `done` fired for the current turn → ignore any late/duplicate
+  // `code` events re-emitted by the backend after the turn ended (astream_events
+  // quirk) which otherwise render a 2nd code block with the full toolbar.
+  let _turnFinished           = false;
+  // True once a code card was rendered this turn → generation yields ONE code
+  // block, so any further `code` event in the same turn is a duplicate.
+  let _codeShownThisTurn      = false;
   let thinkingDotsEl          = null;
   let conversationStarted     = false;
   let isGenerating            = false;
-
-  // ── Context state ──────────────────────────────────────────────────────────
   let activeCtx = {
     fileName: null, filePath: null, language: null,
     selection: null, issues: null, branch: null, smartPrompts: [],
   };
   let chipEnabled = { file: true, selection: true, issues: true };
-
-  // ── Chat history ───────────────────────────────────────────────────────────
   let chatHistory = [];
 
-  // ── Sessions cache (for drawer) ────────────────────────────────────────────
   let _allSessions = [];
 
-  // ── Smart prompts cache ────────────────────────────────────────────────────
+ 
   let _lastSmartPrompts = [];
   let _suggestOpen      = false;
 
@@ -93,6 +89,14 @@
       if (on) { statusEl.classList.add("loading"); }
       else    { statusEl.classList.remove("loading"); setStatus(""); }
     }
+  }
+
+  // Remove ```lang ... ``` fenced blocks (already shown as code cards), keep prose.
+  function _stripFencedCode(text) {
+    return String(text)
+      .replace(/```[\w+.\-]*\n[\s\S]*?```/g, "")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
   }
 
   // ── Markdown renderer ──────────────────────────────────────────────────────
@@ -160,8 +164,6 @@
 
   function _appendMetadata(el, data) {
     if (!data) { return; }
-
-    // Merge plan-level agents with done-level metadata into a single line
     const plan = _currentPlanData || {};
     const hasAgents = Array.isArray(plan.selected_agents) && plan.selected_agents.length > 0;
     if (data.intent || data.context_level || data.target_file || hasAgents) {
@@ -179,8 +181,15 @@
       el.appendChild(meta);
     }
 
+    // The code is already shown once via the `code` event this turn — do NOT
+    // render it a second time here. Only render from metadata when no code card
+    // was shown this turn (e.g. restoring history, which has no `code` event).
     const genCode = data.generated_code || currentGeneratedCode || "";
-    if (genCode) { _appendCodeBlock(el, genCode, data.language || "", data.target_file || ""); }
+    if (genCode && !_codeShownThisTurn) {
+      const _isNew = !!(_currentPlanData &&
+        ["new_class", "code_generation", "test_generation"].indexOf(_currentPlanData.intent) !== -1);
+      _appendCodeBlock(el, genCode, data.language || "", data.target_file || "", _isNew);
+    }
 
     if (data.generation_valid === false) {
       const err = document.createElement("div");
@@ -202,7 +211,7 @@
     }
   }
 
-  function _appendCodeBlock(parent, codeText, language, filePath) {
+  function _appendCodeBlock(parent, codeText, language, filePath, isNewCode) {
     if (!codeText || !codeText.trim()) { return; }
 
     const wrap = document.createElement("div");
@@ -273,11 +282,31 @@
       setTimeout(() => { applyBtn.textContent = "Apply"; applyBtn.disabled = false; }, 3000);
     };
 
+    // New file — save generated NEW code (tests / new class / new file) to a file
+    const newFileBtn = document.createElement("button");
+    newFileBtn.textContent = "New file";
+    newFileBtn.title       = "Save as a new file in the project";
+    newFileBtn.onclick     = () => vscode.postMessage({
+      command:  "newFile",
+      code:     codeText,
+      language: language || "",
+      filePath: filePath || (activeCtx.filePath || ""),
+    });
+
     actions.appendChild(copyBtn);
-    actions.appendChild(insertBtn);
-    actions.appendChild(replaceBtn);
-    actions.appendChild(diffBtn);
-    actions.appendChild(applyBtn);
+    if (isNewCode) {
+      // Code nouveau (nouveau fichier / tests / nouvelle classe) : rien à remplacer
+      // dans un fichier existant → on ne propose que Copy + New file.
+      actions.appendChild(newFileBtn);
+    } else {
+      // Code qui modifie du code existant → actions d'application in-place.
+      // « New file » est réservé à la génération d'un NOUVEAU fichier/test
+      // (branche isNewCode ci-dessus) — pas aux corrections → non affiché ici.
+      actions.appendChild(insertBtn);
+      actions.appendChild(replaceBtn);
+      actions.appendChild(diffBtn);
+      actions.appendChild(applyBtn);
+    }
     pre.appendChild(actions);
     wrap.appendChild(pre);
     parent.appendChild(wrap);
@@ -288,11 +317,6 @@
     return String(p).split(/[\\/]/).slice(-2).join("/");
   }
 
-  // ── Upgrade markdown code blocks with action buttons ──────────────────────
-  // Called after streaming completes or after a static assistant message is rendered.
-  // Skips blocks that already have .code-actions (added by _appendCodeBlock).
-  // targetFile: the file the code block belongs to (from done.target_file or plan.target_file).
-  // Falls back to activeCtx.filePath so restored/answer messages still work.
   function _upgradeCodeBlocks(container, targetFile) {
     if (!container) { return; }
     const fp = targetFile || activeCtx.filePath || "";
@@ -336,15 +360,26 @@
         setTimeout(() => { applyBtn.textContent = "Apply"; applyBtn.disabled = false; }, 3000);
       };
 
+      const lang = (codeEl.className.match(/language-(\w+)/) || [])[1] || "";
+      const newFileBtn = document.createElement("button");
+      newFileBtn.textContent = "New file";
+      newFileBtn.title       = "Save as a new file in the project";
+      newFileBtn.onclick     = () => vscode.postMessage({ command: "newFile", code: codeText, language: lang, filePath: fp });
+
       actions.appendChild(copyBtn);
       actions.appendChild(insertBtn);
       actions.appendChild(diffBtn);
       actions.appendChild(applyBtn);
+      // « New file » uniquement pour une génération de NOUVEAU fichier/test.
+      // Les blocs de code d'une correction/explication (ex. « Corrected Code »
+      // d'un « Find bugs ») ne doivent pas proposer la création de fichier.
+      const _isGenTurn = !!(_currentPlanData &&
+        ["new_class", "code_generation", "test_generation"].indexOf(_currentPlanData.intent) !== -1);
+      if (_isGenTurn) { actions.appendChild(newFileBtn); }
       pre.appendChild(actions);
     });
   }
 
-  // ── Thinking dots ──────────────────────────────────────────────────────────
   let _thinkingStartedAt = 0;
   let _thinkingTimer     = null;
 
@@ -430,8 +465,14 @@
     if (!currentAssistantEl) { startAssistantMessage(); }
     // When no token events arrived (sync LLM path: code_generation, validate, etc.),
     // render the full response from the done event directly.
-    if (!currentAssistantText && data && data.response) {
-      currentAssistantText = data.response;
+    let _responseText = (data && data.response) || "";
+    // De-dup: if the code was already shown via a `code` event (generation),
+    // strip fenced code blocks from the final response so it isn't rendered twice.
+    if (currentGeneratedCode && _responseText) {
+      _responseText = _stripFencedCode(_responseText);
+    }
+    if (!currentAssistantText && _responseText) {
+      currentAssistantText = _responseText;
       if (currentAssistantContent) {
         currentAssistantContent.innerHTML = renderMarkdown(currentAssistantText);
       }
@@ -454,6 +495,7 @@
     currentAssistantText    = "";
     currentGeneratedCode    = "";
     _currentPlanData        = null;
+    _codeShownThisTurn      = false;
     scrollToBottom();
   }
 
@@ -1094,6 +1136,8 @@
       }
 
       case "assistantStart":
+        _turnFinished      = false;
+        _codeShownThisTurn = false;
         startAssistantMessage();
         break;
 
@@ -1124,20 +1168,36 @@
         break;
       }
 
-      case "code":
+      case "code": {
+        // Ignore duplicate/late code events: after the turn finished, or once a
+        // code card was already rendered this turn (generation yields ONE block).
+        if (_turnFinished || _codeShownThisTurn) { break; }
         currentGeneratedCode = msg.content || currentGeneratedCode;
         if (!currentAssistantEl) { startAssistantMessage(); }
+        // Le LLM de génération streame aussi le code (fencé) dans la prose : on le
+        // retire pour ne pas l'afficher deux fois (prose streamée + cette carte).
+        if (currentAssistantText && currentAssistantContent) {
+          currentAssistantText = _stripFencedCode(currentAssistantText);
+          currentAssistantContent.innerHTML = renderMarkdown(currentAssistantText);
+        }
+        // Code nouveau (nouvelle classe / génération / tests) → carte avec « New file » seul.
+        const _isNewCode = !!(_currentPlanData &&
+          ["new_class", "code_generation", "test_generation"].indexOf(_currentPlanData.intent) !== -1);
         _appendCodeBlock(
           currentAssistantEl,
           msg.content || "",
           msg.language || "",
-          (_currentPlanData && _currentPlanData.target_file) || activeCtx.filePath || ""
+          (_currentPlanData && _currentPlanData.target_file) || activeCtx.filePath || "",
+          _isNewCode
         );
+        _codeShownThisTurn = true;
         scrollToBottom();
         break;
+      }
 
       case "done":
         finishAssistantMessage(msg.data || {});
+        _turnFinished = true;   // toute réémission `code` tardive sera ignorée
         break;
 
       case "answer":

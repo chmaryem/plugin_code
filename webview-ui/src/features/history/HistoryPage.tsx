@@ -1,54 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import {
-  Bot,
-  Clock,
-  GitPullRequest,
-  RefreshCw,
-  Search,
-  Wrench,
-  Zap,
-  BookOpen,
-} from "lucide-react";
-import { useHistoryStore, type HistoryTab } from "../../store/historyStore";
+import { RefreshCw, Search } from "lucide-react";
+import { useHistoryStore } from "../../store/historyStore";
 import { HistoryStatsCards } from "./components/HistoryStatsCards";
 import { HistoryFilters } from "./components/HistoryFilters";
 import { HistoryTabContent } from "./components/HistoryTabContent";
 import { HistoryDetailPanel } from "./components/HistoryDetailPanel";
-
-// ── Tab bar ───────────────────────────────────────────────────────────────────
-
-const TABS: { id: HistoryTab; label: string; icon: React.ReactNode }[] = [
-  { id: "timeline",      label: "Timeline",      icon: <Clock size={13} /> },
-  { id: "conversations", label: "Conversations", icon: <Bot size={13} /> },
-  { id: "cicd",         label: "CI/CD",          icon: <Zap size={13} /> },
-  { id: "git",          label: "Git & PRs",      icon: <GitPullRequest size={13} /> },
-  { id: "fixes",        label: "Fixes",          icon: <Wrench size={13} /> },
-  { id: "memory",       label: "Memory",         icon: <BookOpen size={13} /> },
-];
-
-function TabBar() {
-  const activeTab = useHistoryStore((s) => s.activeTab);
-  const setTab = useHistoryStore((s) => s.setTab);
-
-  return (
-    <div className="flex gap-1 border-b border-caBorder pb-0">
-      {TABS.map((t) => (
-        <button
-          key={t.id}
-          onClick={() => setTab(t.id)}
-          className={`flex items-center gap-1.5 rounded-t-lg border-b-2 px-3 py-2.5 text-[11px] font-semibold transition ${
-            activeTab === t.id
-              ? "border-caPrimary text-caPrimary"
-              : "border-transparent text-slate-400 hover:text-slate-200"
-          }`}
-        >
-          {t.icon}
-          {t.label}
-        </button>
-      ))}
-    </div>
-  );
-}
 
 // ── Search bar ────────────────────────────────────────────────────────────────
 
@@ -87,13 +43,14 @@ export function HistoryPage() {
   const loadingSummary = useHistoryStore((s) => s.loadingSummary);
   const selectedEvent  = useHistoryStore((s) => s.selectedEvent);
   const loadingDetail  = useHistoryStore((s) => s.loadingDetail);
-  const activeTab      = useHistoryStore((s) => s.activeTab);
+  const filters        = useHistoryStore((s) => s.filters);
   const error          = useHistoryStore((s) => s.error);
 
   const fetchSummary          = useHistoryStore((s) => s.fetchSummary);
   const fetchTimeline         = useHistoryStore((s) => s.fetchTimeline);
   const selectEvent           = useHistoryStore((s) => s.selectEvent);
   const clearSelected         = useHistoryStore((s) => s.clearSelectedEvent);
+  const applyCardFilter       = useHistoryStore((s) => s.applyCardFilter);
   const refresh               = useHistoryStore((s) => s.refresh);
   const subscribeToWsUpdates  = useHistoryStore((s) => s.subscribeToWsUpdates);
 
@@ -177,6 +134,8 @@ export function HistoryPage() {
                   }
                 }
                 loading={loadingSummary}
+                filters={filters}
+                onCardClick={applyCardFilter}
               />
             </div>
           )}
@@ -193,19 +152,12 @@ export function HistoryPage() {
             <SearchBar />
           </div>
 
-          {/* ── Filters (timeline only) ─────────────────────────────────────── */}
-          {activeTab === "timeline" && (
-            <div className="mb-4">
-              <HistoryFilters />
-            </div>
-          )}
-
-          {/* ── Tabs ───────────────────────────────────────────────────────── */}
+          {/* ── Source / status / date filters ─────────────────────────────── */}
           <div className="mb-4">
-            <TabBar />
+            <HistoryFilters />
           </div>
 
-          {/* ── Content ────────────────────────────────────────────────────── */}
+          {/* ── Unified timeline feed ──────────────────────────────────────── */}
           <HistoryTabContent onSelectEvent={handleSelectEvent} />
         </div>
       </div>

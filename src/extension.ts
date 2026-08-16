@@ -1,13 +1,10 @@
-/**
- * extension.ts — Point d'entrée de l'extension VS Code.
- */
-
 import * as vscode from "vscode";
 import * as cp from "child_process";
 import * as path from "path";
 
 import { BackendClient } from "./backendClient";
 import { AuthManager } from "./auth/AuthManager";
+import { AuthStatusBarItem, registerAuthQuickPick } from "./auth/AuthStatusBarItem";
 import { setAuthTokenProvider } from "./auth/authBridge";
 import { DiagnosticsManager } from "./diagnostics";
 import { CodeAuditorActionProvider } from "./codeActions";
@@ -20,7 +17,7 @@ import { registerCommands } from "./commands";
 import { WatchInlineManager } from "./watch/WatchInlineManager";
 import { WatchCodeLensProvider } from "./watch/WatchCodeLensProvider";
 import { WatchHoverProvider } from "./watch/WatchHoverProvider";
-import { ChatSidebarProvider } from "./webview/ChatSidebarProvider";
+import { CodeAuditorSidebarProvider } from "./sidebar/CodeAuditorSidebarProvider";
 import { HardeningManager } from "./hardening/HardeningManager";
 import { HardeningTreeProvider } from "./hardening/HardeningView";
 import { HardeningCodeLensProvider } from "./hardening/HardeningCodeLensProvider";
@@ -107,23 +104,34 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     await vscode.commands.executeCommand("codeAuditor.startWatch");
   };
 
+  // On sign-out: stop the Watch first so the backend FileWatcher and its cached
+  // events snapshot are torn down while we still hold a valid token. Otherwise the
+  // next sign-in + window reload replays the previous session's stale results.
+  // executeCommand resolves lazily, so the stopWatch command need not exist yet.
+  authManager.onSignOut = async () => {
+    try {
+      await vscode.commands.executeCommand("codeAuditor.stopWatch");
+    } catch {
+      // Best-effort — never block sign-out on a watch-teardown error.
+    }
+  };
+
+  // ── Auth StatusBarItem + QuickPick ───────────────────────────────────────────
+  const authStatusBar = new AuthStatusBarItem(authManager);
+
   context.subscriptions.push(
     authManager,
     authManager.registerUriHandler(),
-    vscode.commands.registerCommand("codeAuditor.signIn", async () => {
-      const token = await vscode.window.showInputBox({
-        title: "Code Auditor sign-in",
-        prompt:
-          "On the dashboard Watch page, click 'Open & connect VS Code'. If asked, paste the pairing token here.",
-        password: true,
-        ignoreFocusOut: true,
-        placeHolder: "Pairing token",
-      });
-      if (token) {
-        await authManager.redeemPairing(token.trim());
-      }
-    }),
+    authStatusBar,
+    registerAuthQuickPick(authManager, context),
+
+    // Sign in: open browser (primary) — pairing token fallback via QuickPick.
+    vscode.commands.registerCommand("codeAuditor.signIn", () =>
+      authManager.startBrowserSignIn()
+    ),
+
     vscode.commands.registerCommand("codeAuditor.signOut", () => authManager.signOut()),
+
     vscode.commands.registerCommand("codeAuditor.authStatus", () => {
       const user = authManager.getUser();
       statusBar?.flashMessage(
@@ -135,50 +143,27 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     })
   );
 
+  // ── Startup notification if not authenticated ─────────────────────────────
+  if (!authManager.isAuthenticated()) {
+    vscode.window.showInformationMessage(
+      "Sign in to Code Auditor AI to enable AI features.",
+      "Sign in",
+      "Continue in local mode"
+    ).then((choice) => {
+      if (choice === "Sign in") {
+        void authManager.startBrowserSignIn();
+      }
+    });
+  }
+
   statusBar = new StatusBarManager();
 
   const diagnostics = new DiagnosticsManager();
   const legacyCodeActions = new CodeAuditorActionProvider();
   const treeProvider = new IssuesTreeProvider();
 
-  const treeView = vscode.window.createTreeView("codeAuditorIssues", {
-    treeDataProvider: treeProvider,
-    showCollapseAll: true,
-  });
-
   // ── Tests panel ───────────────────────────────────────────────────────────
   const testTreeProvider = new TestsTreeProvider();
-  const testTreeView = vscode.window.createTreeView("codeAuditorTests", {
-    treeDataProvider: testTreeProvider,
-    showCollapseAll:  true,
-  });
-
-  // Keep the sidebar badge (number bubble on the Tests icon) in sync with
-  // the number of files that have generated tests.
-  testTreeProvider.onDidChangeTreeData(() => {
-    const failures = testTreeProvider.filesWithFailures;
-    const gaps     = testTreeProvider.filesWithGaps;
-    const total    = testTreeProvider.filesWithTests;
-
-    if (failures > 0) {
-      testTreeView.badge = {
-        value:   failures,
-        tooltip: `${failures} file${failures !== 1 ? "s" : ""} with failing tests`,
-      };
-    } else if (gaps > 0) {
-      testTreeView.badge = {
-        value:   gaps,
-        tooltip: `${gaps} file${gaps !== 1 ? "s" : ""} missing tests`,
-      };
-    } else if (total > 0) {
-      testTreeView.badge = {
-        value:   total,
-        tooltip: `${total} file${total !== 1 ? "s" : ""} with generated tests`,
-      };
-    } else {
-      testTreeView.badge = undefined;
-    }
-  });
 
   // Feed the active editor context into the Tests panel empty state.
   const TESTABLE_LANGS = new Set([
@@ -199,36 +184,33 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   );
   updateTestActiveFile(vscode.window.activeTextEditor);
 
-  // ── Startup scan: detect test files already on disk from prior sessions ───
-  const _testableExts: Record<string, string> = {
-    ".py": "python", ".java": "java",
-    ".js": "javascript", ".ts": "typescript",
-    ".jsx": "javascriptreact", ".tsx": "typescriptreact",
-  };
-  const _inferTestPath = (src: string, lang: string): string => {
-    const sep   = src.includes("/") ? "/" : "\\";
-    const parts = src.split(/[/\\]/);
-    const base  = parts.pop() ?? "";
-    const dot   = base.lastIndexOf(".");
-    const ext   = dot > 0 ? base.slice(dot) : "";
-    const stem  = ext ? base.slice(0, -ext.length) : base;
-    const dir   = parts.join(sep);
-    if (lang === "python")     return `${dir}${sep}test_${stem}${ext}`;
-    if (lang === "java")       return `${dir}${sep}${stem}Test${ext}`;
-    if (lang === "typescript" || lang === "typescriptreact") return `${dir}${sep}${stem}.spec${ext}`;
-    return `${dir}${sep}${stem}.test${ext}`;
-  };
+  // ── Startup scan: full-project test-gap scan (testTreeProvider ↔ backend) ──
+  // Replaces the old textDocuments-only scan, which only registered files that
+  // were both already open AND already had a test on disk — a file with no
+  // tests (or one that simply wasn't open yet) never entered the panel at all.
+  // This scan covers every source file in the project and always reflects the
+  // current disk truth, so the panel's state is correct again after every
+  // extension activation without needing separate persisted storage.
   const scanExistingTestFiles = async (): Promise<void> => {
-    for (const doc of vscode.workspace.textDocuments) {
-      const src  = doc.uri.fsPath;
-      const lang = _testableExts[src.slice(src.lastIndexOf(".")).toLowerCase()];
-      if (!lang) continue;
-      const testPath = _inferTestPath(src, lang);
-      try {
-        await vscode.workspace.fs.stat(vscode.Uri.file(testPath));
-        const raw = await vscode.workspace.fs.readFile(vscode.Uri.file(testPath));
-        testTreeProvider.markExistingTestFile(src, lang, testPath, Buffer.from(raw).toString("utf-8"));
-      } catch { /* test file doesn't exist — skip */ }
+    try {
+      const result = await client!.scanProjectTests(projectPath);
+      for (const f of result.files) {
+        if (f.has_test && f.test_file) {
+          try {
+            const raw = await vscode.workspace.fs.readFile(vscode.Uri.file(f.test_file));
+            testTreeProvider.markExistingTestFile(f.file_path, f.language, f.test_file, Buffer.from(raw).toString("utf-8"));
+          } catch { /* test file vanished between scan and read — skip */ }
+        } else if (!f.has_test) {
+          testTreeProvider.updateFromTestGap(f.file_path, {
+            recommendation: f.reason,
+            relatedTestFiles: [],
+            language: f.language,
+          });
+        }
+      }
+    } catch {
+      // Backend unreachable — the panel just stays empty until Watch/generation
+      // events populate it incrementally; activation must never block on this.
     }
   };
   // Run after a short delay so the workspace is fully loaded.
@@ -252,23 +234,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   });
   context.subscriptions.push(testFileWatcher);
 
-  // ── Smart Git cockpit panel ────────────────────────────────────────────────────
+  // ── Smart Git ─────────────────────────────────────────────────────────────
   const smartGitProvider = new SmartGitTreeProvider();
-  const smartGitView = vscode.window.createTreeView("codeAuditorSmartGit", {
-    treeDataProvider: smartGitProvider,
-    showCollapseAll:  false,
-  });
-  context.subscriptions.push(smartGitView);
-
-  // Badge = number of blocking checks (secrets, conflicts, blocked readiness).
-  // The badge updates automatically on every tree change; clicking the panel
-  // title reveals the cockpit, where the Readiness row drives the next action.
-  smartGitProvider.onDidChangeTreeData(() => {
-    const blockers = smartGitProvider.blockerCount;
-    smartGitView.badge = blockers > 0
-      ? { value: blockers, tooltip: `${blockers} Git blocker${blockers !== 1 ? "s" : ""} to resolve — open Smart Git` }
-      : undefined;
-  });
 
   // ── Git state tracker (native VS Code Git API) → staleness + auto-scan ─────
   // Drives real-time freshness: stage/unstage/commit/branch changes mark the
@@ -308,11 +275,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     { language: "csharp" },
   ];
 
-  const chatSidebarProvider = new ChatSidebarProvider(
+  const sidebarProvider = new CodeAuditorSidebarProvider(
     context.extensionUri,
     client,
-    context,            // workspaceState for local chat history
-    watchInlineManager, // live Watch issues for smart prompts + issue chip
+    context,
+    watchInlineManager,
   );
 
   // ── Hardening: manager + sidebar cockpit + CodeLens ───────────────────────
@@ -328,40 +295,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       treeProvider.updateFromHardeningAnalysis(ev);
     }),
   );
-
-  // fix accepted: inject before/after inline into the matching issue row —
-  // dev sees "fix ✓" and can Preview & Apply directly from the Issues Panel.
   context.subscriptions.push(
     hardeningManager.onDidAcceptFix((ev) => {
       treeProvider.injectHardeningFix(ev);
     }),
   );
 
-  const hardeningView = vscode.window.createTreeView("codeAuditorHardening", {
-    treeDataProvider: hardeningTreeProvider,
-    showCollapseAll:  false,
-  });
-
-  context.subscriptions.push(hardeningView, hardeningManager, hardeningTreeProvider, hardeningCodeLens);
-
-  // Let the Watch CodeLens know about the Hardening Manager so it can step
-  // back when the file is in "running" or "awaiting" state (avoid competing
-  // "Apply fix" vs "Keep & apply fix" buttons in the same file).
+  context.subscriptions.push(hardeningManager, hardeningTreeProvider, hardeningCodeLens);
   watchCodeLensProvider.setHardeningManager(hardeningManager);
 
-  // ── Notifications — KB approval badge in the Code Auditor panel title ────
-  // Signal: numeric badge on the "Code Auditor Issues" panel title (and the
-  // activity bar icon) when KB pattern suggestions are pending.
-  // Developer clicks codeAuditor.showNotifications at their own pace — no
-  // auto-opening panel of any kind.
   const notifProvider = new NotificationsProvider(
     client!,
     (msg, ms) => statusBar!.flashMessage(msg, ms),
-    (n) => {
-      treeView.badge = n > 0
-        ? { value: n, tooltip: `${n} KB suggestion${n !== 1 ? "s" : ""} pending — click to review` }
-        : undefined;
-    },
+    (_n) => { /* badge handled by CockpitViewProvider */ },
     context.extensionUri,
   );
   context.subscriptions.push(notifProvider);
@@ -370,14 +316,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.languages.registerCodeLensProvider(SUPPORTED_LANGS, watchCodeLensProvider),
     vscode.languages.registerCodeLensProvider(SUPPORTED_LANGS, hardeningCodeLens),
     vscode.languages.registerHoverProvider(SUPPORTED_LANGS, watchHoverProvider),
-    vscode.window.registerWebviewViewProvider(ChatSidebarProvider.viewType, chatSidebarProvider),
+    vscode.window.registerWebviewViewProvider(CodeAuditorSidebarProvider.viewType, sidebarProvider),
     watchInlineManager,
     watchCodeLensProvider
   );
 
-  // ── Advanced Providers: providers/* ───────────────────────────────────────
-  // Ces providers sont chargés dynamiquement pour éviter de casser la compilation
-  // si un fichier provider n'est pas encore présent.
+  // Backend connectivity for the sidebar is driven by the provider's own
+  // ConnectionStateManager (15s poll) via setBackendStatus — no separate timer
+  // here, to avoid a redundant 3rd /health poller.
+
   try {
     const { InlineCompletionProvider } = require("./providers/InlineCompletionProvider");
 
@@ -393,9 +340,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     } else {
       console.log("Code Auditor: inline completion disabled via settings");
     }
-
-    // ── Debug command: test inline completion endpoint ────────────────────────
-    // Run via Command Palette: "Code Auditor: Test Inline Completion"
     context.subscriptions.push(
       vscode.commands.registerCommand("codeAuditor.testInlineCompletion", async () => {
         const editor = vscode.window.activeTextEditor;
@@ -546,6 +490,49 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
   );
 
+  // ── Sidebar data bridges: push getSummary() into the unified WebviewView ──
+  // Push auth profile to sidebar whenever auth state changes.
+  const pushAuthToSidebar = () => {
+    const u = authManager.getUser();
+    sidebarProvider.setAuthInfo({
+      isAuthenticated: authManager.isAuthenticated(),
+      authState:       authManager.getAuthState(),
+      email:           u?.email,
+      name:            u?.name,
+      role:            u?.role,
+    });
+  };
+  // Initial push (authManager already loaded at this point).
+  pushAuthToSidebar();
+
+  context.subscriptions.push(
+    authManager.onDidChangeState(() => pushAuthToSidebar()),
+    treeProvider.onDidChangeTreeData!(() => {
+      sidebarProvider.updateIssues(treeProvider.getSummary());
+    }),
+    testTreeProvider.onDidChangeTreeData!(() => {
+      sidebarProvider.updateTests(testTreeProvider.getSummary());
+    }),
+    smartGitProvider.onDidChangeTreeData!(() => {
+      sidebarProvider.updateGit(smartGitProvider.getSummary());
+    }),
+    hardeningTreeProvider.onDidChangeTreeData!(() => {
+      sidebarProvider.updateHardening(hardeningTreeProvider.getSummary());
+    }),
+    vscode.window.onDidChangeActiveTextEditor((editor) => {
+      if (editor?.document) {
+        sidebarProvider.setActiveFile(editor.document.uri.fsPath, editor.document.languageId);
+      }
+    }),
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand(
+      "codeAuditor.openCockpit",
+      () => vscode.commands.executeCommand("codeAuditorMain.focus"),
+    ),
+  );
+
   if (analyzeOnSave) {
     const onSaveDisposable = vscode.workspace.onDidSaveTextDocument(async (doc) => {
       const supported = ["python", "java", "javascript", "typescript"];
@@ -599,18 +586,41 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     diagnostics,
     legacyCodeActions,
     statusBar,
-    treeView,
     treeProvider,
-    testTreeView,
     testTreeProvider,
-    smartGitView,
-    smartGitProvider
+    smartGitProvider,
   );
 
   // Resume auto-Watch after a folder-open reload triggered by the sign-in handoff.
   if (context.globalState.get(PENDING_AUTO_WATCH)) {
     void context.globalState.update(PENDING_AUTO_WATCH, false);
     setTimeout(() => void vscode.commands.executeCommand("codeAuditor.startWatch"), 1500);
+  } else {
+    // Reconnect after a plain window reload (Ctrl+R). The backend FileWatcher
+    // survives the reload (server process keeps running) and keeps analyzing on
+    // save — but the freshly re-created WatchController has no WebSocket, so those
+    // broadcasts reach no client and the panel stays empty despite the backend
+    // working. If the backend reports it is still watching, re-run startWatch
+    // (idempotent on both sides) to re-attach the WebSocket and replay the last
+    // snapshot into the panel.
+    setTimeout(() => {
+      void (async () => {
+        try {
+          const status = await client!.getWatchStatus().catch(() => null);
+          if (!status?.is_running) return;
+          const projects = (status.stats?.projects as string[] | undefined) ?? [];
+          const norm = (p: string) => p.replace(/\\/g, "/").toLowerCase();
+          const here = norm(projectPath);
+          const matches =
+            projects.some((p) => norm(p) === here) ||
+            norm(status.project_path ?? "") === here ||
+            projects.length === 0; // single-project backend: reconnect anyway
+          if (matches) {
+            await vscode.commands.executeCommand("codeAuditor.startWatch");
+          }
+        } catch { /* best-effort reconnect */ }
+      })();
+    }, 1500);
   }
 
   console.log("Code Auditor AI extension activated ✓");

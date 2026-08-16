@@ -76,6 +76,10 @@ export interface HardeningSession {
   errorMsg:      string;
   cancelFn:      (() => void) | null;  // abort the SSE stream
   attemptLog:    AttemptEntry[];       // chronological history of what the agent tried
+  // Staleness tracking
+  fileHash:      string;               // content hash at scan start — used to detect stale results
+  isStale:       boolean;              // true when file changed after scan
+  scannedAt:     Date | null;          // timestamp of last completed scan
 }
 
 // ─── HardeningManager ─────────────────────────────────────────────────────────
@@ -110,6 +114,9 @@ export class HardeningManager implements vscode.Disposable {
   /** One session per normalized file path. */
   private readonly sessions = new Map<string, HardeningSession>();
 
+  /** Auto-purge timers: done/error sessions removed after 90s. */
+  private readonly _purgeTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
   // ── Session lifecycle ──────────────────────────────────────────────────────
 
   public initSession(filePath: string, language = "python", maxIterations = 6): HardeningSession {
@@ -134,6 +141,9 @@ export class HardeningManager implements vscode.Disposable {
       errorMsg:      "",
       cancelFn:      null,
       attemptLog:    [],
+      fileHash:      "",
+      isStale:       false,
+      scannedAt:     null,
     };
 
     this.sessions.set(path, session);
@@ -188,13 +198,42 @@ export class HardeningManager implements vscode.Disposable {
   }
 
   public setError(filePath: string, msg: string): void {
-    const s = this.sessions.get(this.norm(filePath));
+    const path = this.norm(filePath);
+    const s = this.sessions.get(path);
     if (s) {
       s.status = "error";
       s.errorMsg = msg;
       s.cancelFn = null;
       this._onChange.fire();
+      this._scheduleAutoPurge(path);
     }
+  }
+
+  /** Record the file content hash at scan start — used to detect stale results. */
+  public setFileHash(filePath: string, hash: string): void {
+    const s = this.sessions.get(this.norm(filePath));
+    if (s) { s.fileHash = hash; s.isStale = false; }
+  }
+
+  /** Mark session results as stale (called when the file changes after a scan). */
+  public markStale(filePath: string): void {
+    const s = this.sessions.get(this.norm(filePath));
+    if (s && (s.status === "done" || s.scannedAt !== null)) {
+      s.isStale = true;
+      this._onChange.fire();
+    }
+  }
+
+  /** Schedule auto-removal of a done/error session after 90 s. */
+  private _scheduleAutoPurge(normPath: string): void {
+    const existing = this._purgeTimers.get(normPath);
+    if (existing) { clearTimeout(existing); }
+    const t = setTimeout(() => {
+      this.sessions.delete(normPath);
+      this._purgeTimers.delete(normPath);
+      this._onChange.fire();
+    }, 90_000);
+    this._purgeTimers.set(normPath, t);
   }
 
   // ── SSE event processing ────────────────────────────────────────────────────
@@ -335,6 +374,8 @@ export class HardeningManager implements vscode.Disposable {
         s.iteration     = Number(event.iterations     ?? s.iteration);
         s.doneReason    = String(event.done_reason    ?? "");
         s.cancelFn      = null;
+        s.scannedAt     = new Date();
+        this._scheduleAutoPurge(this.norm(filePath));
         break;
       }
 
@@ -342,6 +383,7 @@ export class HardeningManager implements vscode.Disposable {
         s.status   = "error";
         s.errorMsg = String(event.content ?? "Unknown error");
         s.cancelFn = null;
+        this._scheduleAutoPurge(this.norm(filePath));
         break;
       }
 
@@ -363,6 +405,8 @@ export class HardeningManager implements vscode.Disposable {
   }
 
   public dispose(): void {
+    for (const t of this._purgeTimers.values()) { clearTimeout(t); }
+    this._purgeTimers.clear();
     this.clearAll();
     this._onChange.dispose();
     this._onAwaiting.dispose();

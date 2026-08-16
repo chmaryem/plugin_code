@@ -1,22 +1,24 @@
 import { useEffect, useState } from "react";
-import { ExternalLink, GitBranch } from "lucide-react";
+import { ExternalLink, GitBranch, LogOut, Loader2 } from "lucide-react";
 import { useSettingsStore } from "../../../store/settingsStore";
 import { SettingRow } from "../components/SettingRow";
-import { Toggle } from "../components/Toggle";
 import { SaveBar } from "../components/SaveBar";
 import { StatusBadge } from "../components/StatusBadge";
 import { TestConnectionButton } from "../components/TestConnectionButton";
 import type { GitSettingsOut } from "../../../api/settingsApi";
-import { settingsApi } from "../../../api/settingsApi";
 import { apiFetch } from "../../../api/client";
 
 export function GitHubGitSettings() {
-  const { settings, status, saving, errors, successMessages, saveGit, markDirty, clearSuccess, testConnection } =
-    useSettingsStore();
+  const {
+    settings, status, saving, errors, successMessages,
+    saveGit, markDirty, clearSuccess, testConnection,
+    disconnectGitHub, disconnectingGitHub,
+  } = useSettingsStore();
 
   const src = settings?.git;
   const [local, setLocal] = useState<Partial<GitSettingsOut>>({});
   const [dirty, setDirty] = useState(false);
+  const [confirmingDisconnect, setConfirmingDisconnect] = useState(false);
 
   useEffect(() => {
     if (src) setLocal({});
@@ -87,6 +89,37 @@ export function GitHubGitSettings() {
                 Connect <ExternalLink size={10} />
               </button>
             )}
+            {githubConnected && !confirmingDisconnect && (
+              <button
+                onClick={() => setConfirmingDisconnect(true)}
+                className="flex items-center gap-1 text-xs text-slate-400 hover:text-caDanger"
+              >
+                <LogOut size={10} />
+                Disconnect
+              </button>
+            )}
+            {githubConnected && confirmingDisconnect && (
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-slate-400">Disconnect this account?</span>
+                <button
+                  onClick={() => setConfirmingDisconnect(false)}
+                  className="text-xs text-slate-400 hover:underline"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={async () => {
+                    await disconnectGitHub();
+                    setConfirmingDisconnect(false);
+                  }}
+                  disabled={disconnectingGitHub}
+                  className="flex items-center gap-1 text-xs font-semibold text-caDanger hover:underline disabled:opacity-60"
+                >
+                  {disconnectingGitHub && <Loader2 size={10} className="animate-spin" />}
+                  Confirm
+                </button>
+              </div>
+            )}
           </div>
         </SettingRow>
 
@@ -123,65 +156,7 @@ export function GitHubGitSettings() {
             className="w-32 rounded-lg bg-caBg border border-caBorder px-3 py-1.5 text-sm text-white focus:outline-none focus:ring-1 focus:ring-caPrimary"
           />
         </SettingRow>
-
-        <SettingRow
-          label="Safe mode"
-          description="Block destructive Git operations (force push, branch delete)."
-        >
-          <Toggle
-            checked={val("safe_mode") ?? true}
-            onChange={(v) => patch("safe_mode", v)}
-          />
-        </SettingRow>
-
-        <SettingRow
-          label="PR analysis mode"
-          description="Speed vs. depth trade-off for pull request reviews."
-        >
-          <select
-            value={val("pr_analysis_mode") ?? "fast"}
-            onChange={(e) => patch("pr_analysis_mode", e.target.value as GitSettingsOut["pr_analysis_mode"])}
-            className="rounded-lg bg-caBg border border-caBorder px-3 py-1.5 text-sm text-white focus:outline-none focus:ring-1 focus:ring-caPrimary"
-          >
-            <option value="fast">Fast</option>
-            <option value="deep">Deep</option>
-          </select>
-        </SettingRow>
-
-        <SettingRow
-          label="Auto-refresh PRs"
-          description="Automatically poll for new pull requests every 5 minutes."
-        >
-          <Toggle
-            checked={val("auto_refresh_prs") ?? false}
-            onChange={(v) => patch("auto_refresh_prs", v)}
-          />
-        </SettingRow>
       </div>
-
-      {githubConnected && (
-        <div className="rounded-xl border border-caBorder bg-caBg px-4 py-4">
-          <p className="text-xs font-semibold text-slate-400 uppercase tracking-wider mb-3">
-            Token Permissions
-          </p>
-          <div className="grid grid-cols-2 gap-2">
-            {[
-              { label: "Read repository", ok: true },
-              { label: "Read pull requests", ok: true },
-              { label: "Create branch", ok: true },
-              { label: "Open PR", ok: true },
-              { label: "Write workflow files", ok: false },
-            ].map(({ label, ok }) => (
-              <div key={label} className="flex items-center gap-2 text-xs">
-                <span className={ok ? "text-caSuccess" : "text-slate-600"}>
-                  {ok ? "✓" : "✗"}
-                </span>
-                <span className={ok ? "text-slate-300" : "text-slate-500"}>{label}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
 
       <div className="flex flex-wrap gap-2">
         <TestConnectionButton

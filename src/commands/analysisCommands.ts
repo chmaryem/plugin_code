@@ -6,7 +6,6 @@
  *   codeAuditor.analyzeProject
  *   codeAuditor.startWatch
  *   codeAuditor.stopWatch
- *   codeAuditor.openDashboard
  *   codeAuditor.restartServer
  *   codeAuditor.openWatchPanel
  *   codeAuditor.openConsole
@@ -21,9 +20,9 @@ import { StatusBarManager } from "../statusBar";
 import { IssuesTreeProvider } from "../treeView";
 import { WatchController } from "../watch/WatchController";
 import { WatchInlineManager } from "../watch/WatchInlineManager";
-import { DashboardPanel } from "../webview/DashboardPanel";
 import { AuthManager } from "../auth/AuthManager";
 import { handleAnalysisResult } from "./watchEventHandler";
+import { CodeAuditorSidebarProvider } from "../sidebar/CodeAuditorSidebarProvider";
 import {
   flash, getFileName, getWorkspacePath, getWorkspacePathOrWarn, getErrorMessage,
 } from "./shared";
@@ -54,6 +53,7 @@ export function registerAnalysisCommands(
       try {
         const result = await client.analyzeFile(filePath, projectPath);
         handleAnalysisResult(result, diagnostics, codeActions, statusBar, treeProvider);
+        void CodeAuditorSidebarProvider.instance?.refreshKbPending();
         const n = result.issues.length;
         flash(
           n === 0
@@ -85,7 +85,6 @@ export function registerAnalysisCommands(
             await client.analyzeProject(projectPath);
             statusBar.setIdle();
             flash("$(check) Project analysis complete");
-            DashboardPanel.createOrShow(context.extensionUri, client);
           } catch (error: unknown) {
             statusBar.setError("Project analysis failed");
             flash(`$(error) Project analysis failed: ${getErrorMessage(error)}`, 6000);
@@ -132,13 +131,6 @@ export function registerAnalysisCommands(
         flash(`$(error) Watch stop failed: ${getErrorMessage(error)}`, 6000);
       }
     }),
-  );
-
-  // ── openDashboard ───────────────────────────────────────────────────────────
-  context.subscriptions.push(
-    vscode.commands.registerCommand("codeAuditor.openDashboard", () =>
-      DashboardPanel.createOrShow(context.extensionUri, client),
-    ),
   );
 
   // ── restartServer ───────────────────────────────────────────────────────────

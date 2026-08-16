@@ -442,6 +442,36 @@ export class IssuesTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   }
 
   /**
+   * Optimistic resolution: remove a single issue from the Issues panel the
+   * instant its fix is applied, so the per-file count and the panel header
+   * reflect the resolution without waiting for the next save-triggered
+   * re-scan. Matches by (line, message); leaves any dangling fix untouched
+   * (it simply stops rendering once its issue row is gone). Returns true if
+   * an issue was removed.
+   */
+  resolveIssue(
+    filePath: string,
+    issue: { line?: number | null; message?: string },
+  ): boolean {
+    const key    = this.normKey(filePath);
+    const result = this.results.get(key);
+    if (!result) return false;
+
+    const next = result.issues.filter(
+      (i) =>
+        !(
+          (i.line ?? null) === (issue.line ?? null) &&
+          (i.message ?? "").trim() === (issue.message ?? "").trim()
+        ),
+    );
+    if (next.length === result.issues.length) return false;
+
+    this.results.set(key, { ...result, issues: next });
+    this._onDidChangeTreeData.fire(undefined);
+    return true;
+  }
+
+  /**
    * Converts a live Watch event into AnalysisResult so the Issues panel stays
    * in sync with Watch mode. Provenance fields (rule, ragDocsUsed, impacted_files)
    * are forwarded from the event without loss.
@@ -604,6 +634,124 @@ export class IssuesTreeProvider implements vscode.TreeDataProvider<TreeNode> {
     }
 
     return [];
+  }
+
+  /** Returns a lightweight summary consumed by the unified sidebar WebviewView. */
+  getSummary(): import("./sidebar/SidebarState").IssuesSidebarData {
+    type Sev    = import("./sidebar/SidebarState").IssueSeverity;
+    type IType  = import("./sidebar/SidebarState").IssueType;
+    type ISource = import("./sidebar/SidebarState").IssueSource;
+
+    /** Canonical 4-value severity — ERROR collapses to HIGH (fixes filter bug). */
+    function toCanonical(raw: string): Sev {
+      const s = (raw || "").toUpperCase();
+      if (s === "CRITICAL")                   return "CRITICAL";
+      if (s === "ERROR" || s === "HIGH")      return "HIGH";
+      if (s === "WARNING" || s === "MEDIUM")  return "WARNING";
+      return "INFO";
+    }
+
+    /** Stable numeric hash (djb2-style, unsigned). */
+    function hash32(str: string): number {
+      let h = 5381;
+      for (let i = 0; i < str.length; i++) {
+        h = (((h << 5) + h) + str.charCodeAt(i)) >>> 0;
+      }
+      return h;
+    }
+
+    /** Infer semantic type from rule + message heuristics. */
+    function inferType(source: string, message: string): IType {
+      const t = `${source} ${message}`.toLowerCase();
+      if (/sql|inject|xss|csrf|cwe|cve|owasp|vuln|secret|password|token|cipher|crypt|sanitiz|authent/.test(t)) return "security";
+      if (/null|none|undefined|exception|crash|npe|overflow|out of bounds|index|unhandled/.test(t))            return "bug";
+      if (/performance|slow|memory|leak|cache|n\+1|inefficient|complexity/.test(t))                           return "performance";
+      if (/concurrent|thread|async|atomic|sync|lock|race|deadlock|reliable/.test(t))                          return "reliability";
+      return "maintainability";
+    }
+
+    /** Source based on the strategy field set by updateFromWatchEvent / updateFromHardeningAnalysis. */
+    function inferSource(strategy: string): ISource {
+      if (strategy === "watch")     return "watch";
+      if (strategy === "hardening") return "hardening";
+      return "one-shot";
+    }
+
+    let totalCount = 0, criticalCount = 0, highCount = 0, warningCount = 0, infoCount = 0;
+    const files: import("./sidebar/SidebarState").IssueSidebarFile[] = [];
+    const now = Date.now();
+
+    for (const result of this.results.values()) {
+      if (!result.issues.length) { continue; }
+
+      const fileName = result.file_path.split(/[/\\]/).pop() ?? result.file_path;
+      const source   = inferSource(result.strategy ?? "");
+      let maxRank = 5;
+
+      const items: import("./sidebar/SidebarState").IssueSidebarItem[] = result.issues.map((issue, idx) => {
+        const sev  = toCanonical(issue.severity);
+        const rank = severityRank(sev);
+        if (rank < maxRank) { maxRank = rank; }
+
+        if (sev === "CRITICAL") { criticalCount++; totalCount++; }
+        else if (sev === "HIGH")    { highCount++;    totalCount++; }
+        else if (sev === "WARNING") { warningCount++; totalCount++; }
+        else                        { infoCount++;    totalCount++; }
+
+        // Match fix: positional first, then code-snippet / line fallback.
+        const fix = result.fixes?.[idx] ?? findFixForIssueDiagnostic(issue, result.fixes ?? []);
+
+        // Prefer issue.title (set by lc_analysis_agent) over message; truncate at 80.
+        const rawTitle = (issue as any).title?.trim() || issue.message;
+        const title    = rawTitle.length > 80 ? rawTitle.slice(0, 77) + "…" : rawTitle;
+
+        // Stable ID: hash of canonical identifying fields.
+        const idSeed = `${result.file_path}|${sev}|${issue.line ?? ""}|${title.slice(0, 60)}`;
+        const id     = `iss-${hash32(idSeed).toString(16)}`;
+
+        const safeApply = !!(fix?.fixed_code?.trim()) && (fix as any).applicable !== false;
+
+        return {
+          id,
+          severity:         sev,
+          type:             inferType(issue.source ?? "", issue.message),
+          source,
+          status:           "open",
+          title,
+          message:          issue.message,
+          ruleId:           issue.source?.trim() || undefined,
+          confidence:       (issue as any).confidence ?? undefined,
+          line:             issue.line ?? undefined,
+          column:           issue.column ?? undefined,
+          fixAvailable:     !!(fix?.fixed_code?.trim()),
+          safeFixAvailable: safeApply,
+          fixCode:          fix?.fixed_code?.trim()   || undefined,
+          currentCode:      fix?.current_code?.trim() || undefined,
+          fixExplanation:   fix?.explanation?.trim()  || undefined,
+          scannedAt:        now,
+        };
+      });
+
+      const maxSev: Sev = maxRank === 0 ? "CRITICAL" : maxRank <= 2 ? "HIGH" : maxRank <= 3 ? "WARNING" : "INFO";
+      files.push({
+        fileName,
+        filePath:    result.file_path,
+        issueCount:  result.issues.length,
+        maxSeverity: maxSev,
+        issues:      items,
+        scannedAt:   now,
+      });
+    }
+
+    files.sort((a, b) => severityRank(a.maxSeverity) - severityRank(b.maxSeverity));
+
+    return {
+      totalCount, criticalCount, highCount, warningCount, infoCount,
+      files,
+      scanStatus:    "idle",
+      lastScanAt:    files.length > 0 ? now : undefined,
+      backendOnline: true,
+    };
   }
 
   dispose(): void {

@@ -26,6 +26,12 @@ export interface PairingTokenOut {
   expires_in: number;
 }
 
+export type PairingStatus = "pending" | "redeemed" | "expired";
+
+export interface PairingStatusOut {
+  status: PairingStatus;
+}
+
 export const authApi = {
   requestCode: (email: string) =>
     apiFetch<RequestCodeOut>(
@@ -59,4 +65,11 @@ export const authApi = {
 
   createPairingToken: () =>
     apiFetch<PairingTokenOut>("/api/auth/pairing-token", { method: "POST" }, true),
+
+  pairingStatus: (token: string) =>
+    apiFetch<PairingStatusOut>(
+      `/api/auth/pairing/${encodeURIComponent(token)}/status`,
+      { method: "GET" },
+      true,
+    ),
 };

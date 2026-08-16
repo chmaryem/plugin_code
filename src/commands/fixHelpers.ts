@@ -181,6 +181,22 @@ export async function handleFixSuccess(
   if (issue?.line != null) {
     watchInlineManager?.clearIssueAtLine(filePath, issue.line);
   }
+
+  // Optimistic resolution: remove this issue from the Issues panel + status-bar
+  // total immediately, so an applied fix is reflected as resolved without
+  // waiting for the save-triggered re-scan. Best-effort — never block the apply
+  // on UI refresh (the re-scan reconciles the list authoritatively afterwards).
+  if (issue) {
+    try {
+      await vscode.commands.executeCommand(
+        "codeAuditor.resolveIssueOptimistic",
+        filePath,
+        issue,
+      );
+    } catch {
+      /* ignore — UI refresh is non-critical */
+    }
+  }
 }
 
 // ─── Application intelligente (5 stratégies) ─────────────────────────────────

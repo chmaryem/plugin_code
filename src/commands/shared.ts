@@ -11,26 +11,30 @@ import * as vscode from "vscode";
 import { StatusBarManager } from "../statusBar";
 import { TestsTreeProvider } from "../testView";
 import { SmartGitTreeProvider } from "../smartGitView";
+import { NotificationsProvider } from "../notifications/NotificationsProvider";
 import { WatchIssue } from "../watch/WatchEventTypes";
 
 // ─── État partagé (live bindings) ────────────────────────────────────────────
 
-export let _statusBar:     StatusBarManager    | undefined;
-export let _testTree:      TestsTreeProvider   | undefined;
+export let _statusBar:     StatusBarManager     | undefined;
+export let _testTree:      TestsTreeProvider    | undefined;
 export let _testStatusBar: vscode.StatusBarItem | undefined;
 export let _smartGit:      SmartGitTreeProvider | undefined;
+export let _notif:         NotificationsProvider | undefined;
 
 /** Initialise l'état partagé — appelé une seule fois depuis registerCommands(). */
 export function setSharedDeps(
   statusBar:     StatusBarManager,
-  testTree:      TestsTreeProvider   | undefined,
-  testStatusBar: vscode.StatusBarItem | undefined,
-  smartGit:      SmartGitTreeProvider | undefined,
+  testTree:      TestsTreeProvider     | undefined,
+  testStatusBar: vscode.StatusBarItem  | undefined,
+  smartGit:      SmartGitTreeProvider  | undefined,
+  notif:         NotificationsProvider | undefined,
 ): void {
   _statusBar     = statusBar;
   _testTree      = testTree;
   _testStatusBar = testStatusBar;
   _smartGit      = smartGit;
+  _notif         = notif;
 }
 
 // ─── Helpers utilitaires ─────────────────────────────────────────────────────
@@ -54,9 +58,11 @@ export function resolveLanguage(filePath: string): string {
     rs:   "rust",
     cs:   "csharp",
   };
+  // On privilégie l'extension du fichier réellement demandé ; l'éditeur actif
+  // ne sert que de dernier recours (sinon un diff/preview focalisé fausse la langue).
   return (
-    vscode.window.activeTextEditor?.document.languageId ??
     map[ext] ??
+    vscode.window.activeTextEditor?.document.languageId ??
     "plaintext"
   );
 }

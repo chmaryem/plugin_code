@@ -15,6 +15,7 @@ interface BackendClientLike {
   getAccessToken?(): Promise<string | undefined>;
   getLatestWatchEvents?(projectPath?: string): Promise<{
     has_data: boolean;
+    timestamp?: number;
     events: unknown[];
   }>;
   approveKbRule?(language: string, pattern: string): Promise<unknown>;
@@ -36,6 +37,15 @@ export class WatchController {
 
   /** Fired on WS connect/disconnect so the host can reflect it in the status bar. */
   public onConnectionChange?: (connected: boolean) => void;
+
+  /**
+   * Max age of a server watch snapshot the client will replay into the tree on
+   * start(). Beyond this, the snapshot is treated as belonging to a prior
+   * session and skipped (see loadLatestEvents). Generous enough that any
+   * same-session window reload still restores results; short enough that a
+   * snapshot leaked past a failed sign-out is not replayed.
+   */
+  private static readonly SNAPSHOT_MAX_AGE_MS = 6 * 60 * 60 * 1000; // 6 hours
 
   private socket: WebSocket | undefined;
   private reconnectTimer: NodeJS.Timeout | undefined;
@@ -154,6 +164,23 @@ export class WatchController {
 
       if (!snapshot?.has_data || !Array.isArray(snapshot.events)) {
         this.log("No latest watch events to load.");
+        return;
+      }
+
+      // Freshness gate (defense-in-depth). The nominal path clears the server
+      // snapshot on sign-out (onSignOut → stopWatch → watch_stop). But if that
+      // call never reaches the server (offline logout, an expired token → 401 on
+      // /watch/stop), the snapshot survives and would be replayed here, showing
+      // the previous session's results with no new edit. A watch snapshot always
+      // reflects recent activity, so anything older than the threshold is from a
+      // prior session and must not silently repopulate the tree.
+      const ts = typeof snapshot.timestamp === "number" ? snapshot.timestamp * 1000 : 0;
+      const ageMs = ts > 0 ? Date.now() - ts : 0;
+      if (ts > 0 && ageMs > WatchController.SNAPSHOT_MAX_AGE_MS) {
+        this.log(
+          `Skipping stale watch snapshot (age ${(ageMs / 3600000).toFixed(1)}h > ` +
+          `${(WatchController.SNAPSHOT_MAX_AGE_MS / 3600000).toFixed(0)}h threshold).`
+        );
         return;
       }
 

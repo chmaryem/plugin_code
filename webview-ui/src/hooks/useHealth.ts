@@ -16,7 +16,6 @@ function normalizeHealthResponse(data: unknown): HealthResponse {
 
 export function useHealth() {
   const backendUrl = useSettingsStore((state) => state.backendUrl);
-  const token = useSettingsStore((state) => state.authToken);
 
   const setChecking = useBackendStore((state) => state.setChecking);
   const setHealth = useBackendStore((state) => state.setHealth);
@@ -28,9 +27,6 @@ export function useHealth() {
     try {
       const response = await fetch(`${backendUrl.replace(/\/$/, "")}/health`, {
         method: "GET",
-        headers: {
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
       });
 
       if (!response.ok) {

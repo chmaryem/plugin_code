@@ -20,11 +20,8 @@ export type SettingsSection =
   | "overview"
   | "ai"
   | "git"
-  | "cicd"
-  | "storage"
   | "security"
-  | "ui"
-  | "advanced";
+  | "ui";
 
 // ── Store state interface ─────────────────────────────────────────────────────
 
@@ -56,6 +53,9 @@ interface SettingsState {
   testing: Record<string, boolean>;
   testResults: Record<string, TestResult>;
 
+  // GitHub disconnect in progress
+  disconnectingGitHub: boolean;
+
   // Error per section (key = section name)
   errors: Record<string, string>;
 
@@ -82,6 +82,7 @@ interface SettingsState {
 
   testConnection: (type: "backend" | "postgres" | "redis" | "github") => Promise<TestResult>;
   clearCache: () => Promise<{ cleared: number; message: string }>;
+  disconnectGitHub: () => Promise<void>;
 
   markDirty: (field: string) => void;
   clearDirty: (section: string) => void;
@@ -106,6 +107,7 @@ export const useSettingsStore = create<SettingsState>()(
       saving: {},
       testing: {},
       testResults: {},
+      disconnectingGitHub: false,
       errors: {},
       successMessages: {},
 
@@ -299,6 +301,16 @@ export const useSettingsStore = create<SettingsState>()(
         const result = await settingsApi.clearCache();
         await get().loadStatus();
         return result;
+      },
+
+      disconnectGitHub: async () => {
+        set({ disconnectingGitHub: true });
+        try {
+          await settingsApi.disconnectGitHub();
+          await get().loadStatus();
+        } finally {
+          set({ disconnectingGitHub: false });
+        }
       },
 
       markDirty: (field) =>

@@ -116,20 +116,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
     const project = useProjectStore.getState();
 
-    // Inline attached files as fenced context blocks, but keep the user bubble
-    // showing only the question (attachments render as chips).
-    const contextBlock = attachments
-      .map((a) => {
-        const body = a.content.slice(0, ATTACHMENT_CHAR_LIMIT);
-        const clipped = a.content.length > ATTACHMENT_CHAR_LIMIT ? "\n… (truncated)" : "";
-        return `File: ${a.name}\n\`\`\`\n${body}${clipped}\n\`\`\``;
-      })
-      .join("\n\n");
+    // Dashboard scope: attachments travel as a STRUCTURED field (attached_files),
+    // not inlined into the prompt, so the backend can gate the perimeter reliably
+    // (attached files are the only code it reads — it never scans the project).
+    const attachedFiles = attachments.map((a) => ({
+      path: a.name,
+      content: a.content.slice(0, ATTACHMENT_CHAR_LIMIT),
+    }));
 
     const question = trimmed || "Review the attached file(s).";
-    const messageToSend = contextBlock
-      ? `Use the attached file context to answer.\n\n${contextBlock}\n\n---\n\n${question}`
-      : question;
+    const messageToSend = question;
 
     const userMsg: ChatMessage = {
       id: newId(),
@@ -172,12 +168,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       message:       messageToSend,
       project_path:  project.projectPath || ".",
       session_id:    get().sessionId,
-      target_file:   project.activeFile,
-      cursor_line:   project.cursorLine,
-      active_function: project.activeFunction,
-      selected_text: project.selectedText,
       // Dashboard context — enriches agent reasoning (branch/repo detected by backend)
       active_module: activePage || "",
+      // Structured attachments — the only code the dashboard chat reads.
+      attached_files: attachedFiles,
     };
 
     abortController = new AbortController();
@@ -205,6 +199,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
               set({ sessionId: ev.session_id });
               persistSessionId(ev.session_id);
             }
+            // Some answer paths (git_question, ci_question) build their
+            // response with plain Python string formatting, not an LLM
+            // stream — no "token" events ever fire for them, so `content`
+            // would otherwise stay empty forever. Fall back to the full
+            // response bundled in "done" whenever streaming never populated it.
+            set((s) => ({
+              messages: s.messages.map((m) =>
+                m.id === assistantMsg.id
+                  ? { ...m, content: m.content || ev.response || m.content }
+                  : m,
+              ),
+            }));
             patchAssistant({
               streaming:    false,
               status:       undefined,

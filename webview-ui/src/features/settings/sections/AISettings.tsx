@@ -119,16 +119,6 @@ export function AISettingsSection() {
           </p>
 
           <SettingRow
-            label="Repository context"
-            description="Include active repository structure in every prompt."
-          >
-            <Toggle
-              checked={val("use_repository_context") ?? true}
-              onChange={(v) => patch("use_repository_context", v)}
-            />
-          </SettingRow>
-
-          <SettingRow
             label="Conversation memory"
             description="Remember past messages within the current session."
           >
@@ -147,26 +137,6 @@ export function AISettingsSection() {
               onChange={(v) => patch("use_rag", v)}
             />
           </SettingRow>
-
-          <SettingRow
-            label="CI/CD context"
-            description="Include last pipeline status and failures."
-          >
-            <Toggle
-              checked={val("use_cicd_context") ?? false}
-              onChange={(v) => patch("use_cicd_context", v)}
-            />
-          </SettingRow>
-
-          <SettingRow
-            label="Smart Git context"
-            description="Include active branch, recent commits, open PRs."
-          >
-            <Toggle
-              checked={val("use_smart_git_context") ?? false}
-              onChange={(v) => patch("use_smart_git_context", v)}
-            />
-          </SettingRow>
         </div>
       </div>
 
@@ -182,16 +152,6 @@ export function AISettingsSection() {
           <Toggle
             checked={val("streaming_enabled") ?? true}
             onChange={(v) => patch("streaming_enabled", v)}
-          />
-        </SettingRow>
-
-        <SettingRow
-          label="Proactive suggestions"
-          description="Automatically suggest code improvements without being asked."
-        >
-          <Toggle
-            checked={val("proactive_enabled") ?? false}
-            onChange={(v) => patch("proactive_enabled", v)}
           />
         </SettingRow>
       </div>

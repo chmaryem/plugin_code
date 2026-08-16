@@ -16,6 +16,24 @@ export interface HistorySummary {
   fixes_this_week: number;
 }
 
+/** Compact, source-aware metadata attached to each timeline event by the
+ *  backend so rows can render rich, source-specific signal inline. */
+export interface SourceMeta {
+  kind: "cicd" | "smart_git" | "chat";
+  // cicd
+  outcome?: string | null;
+  stage_failed?: string | null;
+  repo?: string | null;
+  // smart_git
+  verdict?: string | null;
+  total_score?: number | null;
+  report_type?: string | null;
+  branch?: string | null;
+  // chat
+  turn_count?: number | null;
+  intent?: string | null;
+}
+
 export interface HistoryEvent {
   id: string;
   event_type: string;
@@ -28,6 +46,7 @@ export interface HistoryEvent {
   metadata: Record<string, unknown> | null;
   created_at: string;
   source_data?: Record<string, unknown> | null;
+  source_meta?: SourceMeta | null;
 }
 
 export interface TimelineResponse {

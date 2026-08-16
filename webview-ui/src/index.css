@@ -24,6 +24,13 @@
   text-rendering: optimizeLegibility;
 }
 
+/* ── Density ────────────────────────────────────────────────────────────────
+   Compact scales the root font-size down; since Tailwind spacing and text
+   sizes are rem-based, every gap, padding and label shrinks proportionally.
+   ────────────────────────────────────────────────────────────────────────── */
+:root { font-size: 16px; }
+:root[data-density="compact"] { font-size: 14px; }
+
 /* ── Light theme ────────────────────────────────────────────────────────── */
 [data-theme="light"] {
   --ca-bg:       248 250 252;  /* #F8FAFC */

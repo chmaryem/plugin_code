@@ -175,6 +175,11 @@ export const settingsApi = {
       method: "POST",
     }),
 
+  disconnectGitHub: () =>
+    apiFetch<{ connected: boolean }>("/api/user/github-disconnect", {
+      method: "POST",
+    }),
+
   resetUser: () =>
     apiFetch<SavedResult>("/api/settings/reset/user", { method: "POST" }),
 

@@ -17,8 +17,7 @@ export class StatusBarManager {
 
   constructor() {
     this.item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
-    this.item.command = "codeAuditor.openDashboard";
-    this.item.tooltip = "Code Auditor — Click to open dashboard";
+    this.item.tooltip = "Code Auditor";
     this.setIdle();
     this.item.show();
   }

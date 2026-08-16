@@ -108,6 +108,28 @@ export class PatchManager {
     return true;
   }
 
+  /** True if a file already exists at `absPath`. */
+  async fileExists(absPath: string): Promise<boolean> {
+    try {
+      await vscode.workspace.fs.stat(vscode.Uri.file(absPath));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Create (or overwrite) a file with `content` and open it.
+   * Used for generated code that is NEW (tests, new class/function, new file) —
+   * where smartApply has nothing to replace. Local file op: the extension owns it.
+   */
+  async writeNewFile(absPath: string, content: string): Promise<void> {
+    const uri  = vscode.Uri.file(absPath);
+    const body = content.replace(/\r\n/g, "\n").replace(/\s+$/, "") + "\n";
+    await vscode.workspace.fs.writeFile(uri, new TextEncoder().encode(body));
+    await vscode.window.showTextDocument(uri, { preview: false });
+  }
+
   // ── Patch computation pipeline ──────────────────────────────────────────────
 
   private _computePatched(original: string, snippet: string): string {

@@ -5,7 +5,6 @@ const MODULE_OPTS = [
   { value: "chat",      label: "ChatAgent" },
   { value: "cicd",      label: "CI/CD" },
   { value: "smart_git", label: "Smart Git" },
-  { value: "fixes",     label: "Fixes" },
 ];
 
 const STATUS_OPTS = [

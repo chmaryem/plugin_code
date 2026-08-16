@@ -1,13 +1,8 @@
 import { create } from "zustand";
 import {
   historyApi,
-  type ConversationItem,
-  type CICDItem,
-  type FixItem,
-  type GitReviewItem,
   type HistoryEvent,
   type HistorySummary,
-  type MemoryFact,
 } from "../api/historyApi";
 import { wsClient } from "../api/wsClient";
 import { useAuthStore } from "./authStore";
@@ -15,19 +10,14 @@ import { useSettingsStore } from "./settingsStore";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
-export type HistoryTab =
-  | "timeline"
-  | "conversations"
-  | "cicd"
-  | "git"
-  | "fixes"
-  | "memory";
-
 export interface HistoryFilters {
-  module: string;    // "all" | "chat" | "cicd" | "smart_git" | "fixes"
+  module: string;    // "all" | "chat" | "cicd" | "smart_git"
   status: string;    // "all" | "completed" | "failed" | "pending"
   dateRange: string; // "all" | "today" | "7d" | "30d"
 }
+
+/** Stat-card → filter shortcut. Clicking a card scopes the unified timeline. */
+export type CardFilter = "chat" | "cicd" | "smart_git" | "open_issues";
 
 function dateRangeBounds(range: string): { date_from?: string; date_to?: string } {
   if (range === "all") return {};
@@ -47,28 +37,19 @@ interface HistoryState {
   // ── Data ───────────────────────────────────────────────────────────────────
   summary: HistorySummary | null;
   timeline: HistoryEvent[];
-  conversations: ConversationItem[];
-  cicdList: CICDItem[];
-  gitList: GitReviewItem[];
-  fixesList: FixItem[];
-  memoryFacts: MemoryFact[];
   selectedEvent: HistoryEvent | null;
 
   // ── UI ─────────────────────────────────────────────────────────────────────
-  activeTab: HistoryTab;
   filters: HistoryFilters;
   searchQuery: string;
 
   // ── Pagination ─────────────────────────────────────────────────────────────
   timelineCursor: string | null;
   timelineHasMore: boolean;
-  tabCursor: string | null;
-  tabHasMore: boolean;
 
   // ── Loading / error ────────────────────────────────────────────────────────
   loadingSummary: boolean;
   loadingTimeline: boolean;
-  loadingTab: boolean;
   loadingDetail: boolean;
   error: string | null;
 
@@ -76,12 +57,10 @@ interface HistoryState {
   fetchSummary: () => Promise<void>;
   fetchTimeline: (reset?: boolean) => Promise<void>;
   fetchMoreTimeline: () => Promise<void>;
-  fetchActiveTab: (reset?: boolean) => Promise<void>;
-  fetchMoreTab: () => Promise<void>;
   selectEvent: (id: string) => Promise<void>;
   clearSelectedEvent: () => void;
-  setTab: (tab: HistoryTab) => void;
   setFilters: (patch: Partial<HistoryFilters>) => void;
+  applyCardFilter: (card: CardFilter) => void;
   setSearch: (q: string) => void;
   refresh: () => Promise<void>;
   reset: () => void;
@@ -89,30 +68,23 @@ interface HistoryState {
   subscribeToWsUpdates: () => () => void;
 }
 
+const DEFAULT_FILTERS: HistoryFilters = { module: "all", status: "all", dateRange: "all" };
+
 // ── Store ─────────────────────────────────────────────────────────────────────
 
 export const useHistoryStore = create<HistoryState>((set, get) => ({
   summary: null,
   timeline: [],
-  conversations: [],
-  cicdList: [],
-  gitList: [],
-  fixesList: [],
-  memoryFacts: [],
   selectedEvent: null,
 
-  activeTab: "timeline",
-  filters: { module: "all", status: "all", dateRange: "all" },
+  filters: { ...DEFAULT_FILTERS },
   searchQuery: "",
 
   timelineCursor: null,
   timelineHasMore: false,
-  tabCursor: null,
-  tabHasMore: false,
 
   loadingSummary: false,
   loadingTimeline: false,
-  loadingTab: false,
   loadingDetail: false,
   error: null,
 
@@ -162,64 +134,6 @@ export const useHistoryStore = create<HistoryState>((set, get) => ({
     await get().fetchTimeline(false);
   },
 
-  fetchActiveTab: async (reset = true) => {
-    const { activeTab } = get();
-    if (activeTab === "timeline") {
-      await get().fetchTimeline(reset);
-      return;
-    }
-    if (get().loadingTab) return;
-
-    set({ loadingTab: true, error: null });
-    if (reset) set({ tabCursor: null });
-
-    try {
-      const cursor = reset ? undefined : (get().tabCursor ?? undefined);
-
-      if (activeTab === "conversations") {
-        const data = await historyApi.getConversations(cursor);
-        set((s) => ({
-          conversations: reset ? data.conversations : [...s.conversations, ...data.conversations],
-          tabCursor: data.next_cursor,
-          tabHasMore: data.has_more,
-        }));
-      } else if (activeTab === "cicd") {
-        const data = await historyApi.getCICD(cursor);
-        set((s) => ({
-          cicdList: reset ? data.analyses : [...s.cicdList, ...data.analyses],
-          tabCursor: data.next_cursor,
-          tabHasMore: data.has_more,
-        }));
-      } else if (activeTab === "git") {
-        const data = await historyApi.getGit(cursor);
-        set((s) => ({
-          gitList: reset ? data.reviews : [...s.gitList, ...data.reviews],
-          tabCursor: data.next_cursor,
-          tabHasMore: data.has_more,
-        }));
-      } else if (activeTab === "fixes") {
-        const data = await historyApi.getFixes(cursor);
-        set((s) => ({
-          fixesList: reset ? data.fixes : [...s.fixesList, ...data.fixes],
-          tabCursor: data.next_cursor,
-          tabHasMore: data.has_more,
-        }));
-      } else if (activeTab === "memory") {
-        const data = await historyApi.getMemory();
-        set({ memoryFacts: data.facts, tabHasMore: false });
-      }
-    } catch (e) {
-      set({ error: e instanceof Error ? e.message : "Failed to load data" });
-    } finally {
-      set({ loadingTab: false });
-    }
-  },
-
-  fetchMoreTab: async () => {
-    if (!get().tabHasMore || get().loadingTab) return;
-    await get().fetchActiveTab(false);
-  },
-
   selectEvent: async (id: string) => {
     set({ loadingDetail: true });
     try {
@@ -234,13 +148,21 @@ export const useHistoryStore = create<HistoryState>((set, get) => ({
 
   clearSelectedEvent: () => set({ selectedEvent: null }),
 
-  setTab: (tab) => {
-    set({ activeTab: tab, selectedEvent: null, tabCursor: null, tabHasMore: false });
-    void get().fetchActiveTab(true);
-  },
-
   setFilters: (patch) => {
     set((s) => ({ filters: { ...s.filters, ...patch } }));
+    void get().fetchTimeline(true);
+  },
+
+  applyCardFilter: (card) => {
+    // Toggle: clicking the same scope again clears it back to "all".
+    const { filters } = get();
+    if (card === "open_issues") {
+      const next = filters.status === "failed" ? "all" : "failed";
+      set((s) => ({ filters: { ...s.filters, module: "all", status: next } }));
+    } else {
+      const next = filters.module === card ? "all" : card;
+      set((s) => ({ filters: { ...s.filters, module: next, status: "all" } }));
+    }
     void get().fetchTimeline(true);
   },
 
@@ -249,26 +171,18 @@ export const useHistoryStore = create<HistoryState>((set, get) => ({
   },
 
   refresh: async () => {
-    await Promise.all([get().fetchSummary(), get().fetchActiveTab(true)]);
+    await Promise.all([get().fetchSummary(), get().fetchTimeline(true)]);
   },
 
   reset: () =>
     set({
       summary: null,
       timeline: [],
-      conversations: [],
-      cicdList: [],
-      gitList: [],
-      fixesList: [],
-      memoryFacts: [],
       selectedEvent: null,
-      activeTab: "timeline",
-      filters: { module: "all", status: "all", dateRange: "all" },
+      filters: { ...DEFAULT_FILTERS },
       searchQuery: "",
       timelineCursor: null,
       timelineHasMore: false,
-      tabCursor: null,
-      tabHasMore: false,
       error: null,
     } as Partial<HistoryState>),
 
@@ -277,22 +191,11 @@ export const useHistoryStore = create<HistoryState>((set, get) => ({
     const backendUrl = useSettingsStore.getState().backendUrl;
     wsClient.connect(backendUrl, token);
 
-    const MODULE_TO_TAB: Record<string, HistoryTab> = {
-      cicd:      "cicd",
-      smart_git: "git",
-      chat:      "conversations",
-      fixes:     "fixes",
-    };
-
-    return wsClient.on("history_update", (data) => {
+    return wsClient.on("history_update", () => {
       const s = get();
-      // Refresh summary cards — cache was already invalidated by backend
+      // Backend already invalidated its caches — refresh summary + the unified feed.
       if (!s.loadingSummary) void s.fetchSummary();
-      // If the active tab matches the updated module, refresh its list too
-      const targetTab = MODULE_TO_TAB[data.module as string];
-      if (targetTab && s.activeTab === targetTab && !s.loadingTab) {
-        void s.fetchActiveTab(true);
-      }
+      if (!s.loadingTimeline) void s.fetchTimeline(true);
     });
   },
 }));

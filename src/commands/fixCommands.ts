@@ -126,7 +126,7 @@ export function registerFixCommands(
       ) => {
         if (!filePath || !fix?.fixed_code?.trim()) {
           flash("$(info) No fix available for this issue.");
-          return;
+          return false;
         }
 
         const uri          = vscode.Uri.file(filePath);
@@ -134,10 +134,22 @@ export function registerFixCommands(
         const originalText = originalDoc.getText();
         const current      = fix.current_code ?? "";
         const fixed        = fix.fixed_code;
+        const fileName     = filePath.replace(/\\/g, "/").split("/").pop() ?? filePath;
 
-        // ── Build preview in memory (B4: always operate on originalText) ─────
-        // findNormalizedMatch returns offsets mapped into originalText, so the
-        // content outside the replaced snippet is never normalised/trimmed.
+        // ── Guard: detect if fix is redundant BEFORE opening the diff ─────────
+        // If the anchor (currentCode) is gone AND the fix code is already present,
+        // the fix was applied by a previous issue's correction — skip silently.
+        if (current.trim() && !originalText.includes(current)) {
+          if (originalText.includes(fixed.trim())) {
+            flash(`$(check) Fix already present in ${fileName} — no change needed.`, 4000);
+            return true;   // caller will mark as applied_locally / fixed
+          }
+          // Anchor gone and fix code not there either: file changed since scan
+          flash(`$(warning) Code anchor not found in ${fileName} — re-scan to refresh fixes.`, 5000);
+          return false;
+        }
+
+        // ── Build preview text (file NOT modified yet) ─────────────────────────
         let previewText: string | undefined;
 
         if (current.trim() && originalText.includes(current)) {
@@ -145,43 +157,25 @@ export function registerFixCommands(
         } else if (current.trim()) {
           const match = findNormalizedMatch(originalText, current);
           if (match) {
-            previewText =
-              originalText.slice(0, match.start) + fixed + originalText.slice(match.end);
+            previewText = originalText.slice(0, match.start) + fixed + originalText.slice(match.end);
           }
         }
 
-        // ── Anchor not found — offer manual fallback ──────────────────────────
+        // ── Anchor not found — clipboard fallback, no file change ─────────────
         if (!previewText) {
-          const fileName = filePath.replace(/\\/g, "/").split("/").pop() ?? filePath;
-
+          const ed = await vscode.window.showTextDocument(originalDoc, { preview: false });
           if (_line > 0) {
-            const ed = await vscode.window.showTextDocument(originalDoc, { preview: false });
             const lp = new vscode.Position(Math.max(0, _line - 1), 0);
             ed.revealRange(new vscode.Range(lp, lp), vscode.TextEditorRevealType.InCenter);
             ed.selection = new vscode.Selection(lp, lp);
           }
-
-          const action = await vscode.window.showQuickPick(
-            [
-              { label: "$(copy) Copy suggested fix code",         value: "copy"    },
-              { label: "$(refresh) Re-run analysis on this file", value: "rerun"   },
-              { label: "$(close) Dismiss",                        value: "dismiss" },
-            ],
-            {
-              title:       `Fix anchor not found · ${fileName} · line ${_line}`,
-              placeHolder: "Cursor is at the issue line — copy the fix and apply manually, or re-run.",
-            },
-          );
-          if (action?.value === "copy") {
-            await vscode.env.clipboard.writeText(fixed);
-            flash("$(copy) Fix code copied to clipboard — paste it at the highlighted line.");
-          } else if (action?.value === "rerun") {
-            await vscode.commands.executeCommand("codeAuditor.analyzeFile");
-          }
-          return;
+          await vscode.env.clipboard.writeText(fixed);
+          flash(`$(copy) Fix copied — anchor not found. Paste at line ${_line} in ${fileName}.`, 5000);
+          return false;
         }
 
-        // ── B1: show diff BEFORE any change — apply only on explicit confirm ──
+        // ── Show diff: real file (left) vs preview in memory (right) ──────────
+        // The virtual doc is read-only in the diff — the file is NOT modified yet.
         const previewDoc = await vscode.workspace.openTextDocument({
           content:  previewText,
           language: originalDoc.languageId,
@@ -195,42 +189,51 @@ export function registerFixCommands(
           { preview: true },
         );
 
+        // ── User decision (non-blocking QuickPick, appears above the diff) ─────
         const choice = await vscode.window.showQuickPick(
           [
             { label: "$(check) Apply this fix",         value: "apply"  },
             { label: "$(close) Cancel — keep original", value: "cancel" },
           ],
-          {
-            title:       `Fix Preview · ${issueLabel}`,
-            placeHolder: "Review the diff above — apply the change?",
-          },
+          { title: `Fix Preview · ${issueLabel}`, placeHolder: "Apply the fix shown in the diff?" },
         );
 
-        if (choice?.value !== "apply") return; // Escape / Cancel: document untouched
+        // Close diff + discard virtual doc WITHOUT triggering the save dialog.
+        // revertAndCloseActiveEditor closes and discards without asking to save.
+        await vscode.commands.executeCommand("workbench.action.revertAndCloseActiveEditor");
 
-        // ── Apply after explicit confirmation ─────────────────────────────────
+        if (choice?.value !== "apply") { return false; }
+
+        // ── Apply to the real file only after explicit confirmation ────────────
+        const matchIdx = current.trim() ? originalText.indexOf(current) : -1;
         const applyEdit = new vscode.WorkspaceEdit();
-        const matchIdx  = current.trim() ? originalText.indexOf(current) : -1;
 
         if (matchIdx >= 0) {
           const start = originalDoc.positionAt(matchIdx);
           const end   = originalDoc.positionAt(matchIdx + current.length);
           applyEdit.replace(uri, new vscode.Range(start, end), fixed);
         } else {
-          const full = new vscode.Range(
-            originalDoc.positionAt(0),
-            originalDoc.positionAt(originalText.length),
+          applyEdit.replace(
+            uri,
+            new vscode.Range(originalDoc.positionAt(0), originalDoc.positionAt(originalText.length)),
+            previewText,
           );
-          applyEdit.replace(uri, full, previewText);
         }
 
         const applied = await vscode.workspace.applyEdit(applyEdit);
-        if (!applied) { flash("$(error) Failed to apply fix."); return; }
+        if (!applied) { flash("$(error) Failed to apply fix."); return false; }
 
-        // Snapshot + green highlight → Keep & Save / Undo via top-of-file CodeLens
+        // ── Open the real file at the changed line ─────────────────────────────
+        const editor = await vscode.window.showTextDocument(uri, { preview: false });
+        if (_line > 0) {
+          const pos = new vscode.Position(Math.max(0, _line - 1), 0);
+          editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
+        }
+
         const changedLines = detectChangedLines(originalText, previewText, _line);
         watchInlineManager?.setPendingFix(filePath, changedLines, originalText);
-        flash("$(check) Fix applied — Keep & Save or Undo via the CodeLens buttons.", 5000);
+        flash("$(check) Fix applied — save the file to verify (CodeLens at top).", 5000);
+        return true;
       },
     ),
   );

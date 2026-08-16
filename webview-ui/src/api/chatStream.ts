@@ -2,12 +2,22 @@ import { useSettingsStore } from "../store/settingsStore";
 import { useAuthStore } from "../store/authStore";
 
 /**
- * SSE transport for POST /api/chat/stream.
+ * SSE transport for POST /api/chat/dashboard/stream.
+ *
+ * The dashboard uses the RESTRICTED chat endpoint: it answers about git / PR /
+ * repo / CI-CD / general questions and only reads files the dev explicitly
+ * attaches — it never scans the whole project (that's the VS Code extension's role).
  *
  * The browser `EventSource` API is GET-only and cannot attach an Authorization
  * header, so it is unusable here. Instead we POST with `fetch`, read the body as
  * a stream, and parse Server-Sent-Event frames (`data: {...}\n\n`) by hand.
  */
+
+/** A file the developer attached via the 📎 button — sent as structured context. */
+export interface AttachedFile {
+  path: string;
+  content: string;
+}
 
 export interface ChatRequestBody {
   message: string;
@@ -22,13 +32,15 @@ export interface ChatRequestBody {
   active_module?: string;
   branch?: string;
   active_repository?: string;
+  /** Files explicitly attached by the dev (dashboard scope = attached-only). */
+  attached_files?: AttachedFile[];
 }
 
 export type ChatStreamEvent =
   | { type: "status"; content: string }
   | { type: "plan"; intent: string; context_level?: string }
   | { type: "token"; content: string }
-  | { type: "done"; session_id: string; intent?: string; context_level?: string; context_sources?: string[] }
+  | { type: "done"; session_id: string; intent?: string; context_level?: string; context_sources?: string[]; response?: string }
   | { type: "error"; content: string };
 
 function backendBase(): string {
@@ -42,7 +54,7 @@ async function openStream(body: ChatRequestBody, signal: AbortSignal, token?: st
   };
   if (token) headers.Authorization = `Bearer ${token}`;
 
-  return fetch(`${backendBase()}/api/chat/stream`, {
+  return fetch(`${backendBase()}/api/chat/dashboard/stream`, {
     method: "POST",
     headers,
     body: JSON.stringify(body),

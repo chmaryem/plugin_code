@@ -198,6 +198,9 @@ export class SmartGitTreeProvider implements vscode.TreeDataProvider<SmartGitNod
 
   private changedFiles: ChangedFileRow[] = [];
 
+  private hookInstalled: boolean | undefined = undefined;
+  private hookBlock: { reason: string; score: number; critical: number; timestamp: string } | undefined = undefined;
+
   // ── Lecture de l'arbre ──────────────────────────────────────────────────────
 
   getTreeItem(element: SmartGitNode): vscode.TreeItem {
@@ -595,6 +598,65 @@ export class SmartGitTreeProvider implements vscode.TreeDataProvider<SmartGitNod
       return "codeAuditor.lintCommit";
     if (report.verdict === "READY")        return "codeAuditor.lintCommit";
     return "";
+  }
+
+
+
+  /** Returns a complete summary consumed by the unified sidebar WebviewView. */
+  getSummary(): import("./sidebar/SidebarState").GitSidebarData {
+    const checksArr: import("./sidebar/SidebarState").GitCheckSummary[] = CHECK_ORDER.map((id) => {
+      const c = this.checks.get(id)!;
+      return { id: c.id, label: c.label, command: c.command, state: c.state, description: c.description, blocking: c.blocking };
+    });
+
+    const blockers = checksArr.filter((c) => c.blocking && (c.state === "error" || c.state === "warn")).map((c) => c.label);
+
+    const linesStr = (this.repo.linesAdded || this.repo.linesRemoved)
+      ? `+${this.repo.linesAdded} / -${this.repo.linesRemoved}`
+      : undefined;
+
+    const stagedFiles: import("./sidebar/SidebarState").GitStagedFile[] = this.changedFiles.map((f) => ({
+      path:     f.path,
+      fileName: f.path.split(/[\\/]/).pop() ?? f.path,
+      status:   f.status,
+      risk:     f.risk,
+      staged:   f.staged,
+    }));
+
+    return {
+      repo:           this.repo.repoName  || undefined,
+      branch:         this.repo.branch    || undefined,
+      stagedCount:    this.repo.stagedCount,
+      changedLines:   linesStr,
+      verdict:        this.readiness.verdict,
+      readinessScore: this.readiness.score,
+      blockers,
+      warnings:       this.readiness.nextAction ? [this.readiness.nextAction] : [],
+      checks:         checksArr,
+      lastScan:       this.repo.lastScan ? new Date(this.repo.lastScan).toISOString() : undefined,
+      stale:          this.repo.stale,
+      backendDown:    this.repo.backendDown,
+      available:      this.repo.available,
+      stagedFiles,
+      hookInstalled:  this.hookInstalled,
+      hookBlock:      this.hookBlock,
+    };
+  }
+
+  setHookInstalled(installed: boolean): void {
+    this.hookInstalled = installed;
+    this._onDidChangeTreeData.fire(undefined);
+  }
+
+  setHookBlock(block: { reason: string; score: number; critical: number; timestamp: string }): void {
+    this.hookBlock = block;
+    this._onDidChangeTreeData.fire(undefined);
+  }
+
+  clearHookBlock(): void {
+    if (!this.hookBlock) return;
+    this.hookBlock = undefined;
+    this._onDidChangeTreeData.fire(undefined);
   }
 
   dispose(): void {

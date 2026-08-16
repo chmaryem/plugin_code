@@ -67,12 +67,6 @@
         "icon": "$(beaker)"
       },
       {
-        "command": "codeAuditor.openDashboard",
-        "title": "Open Dashboard",
-        "category": "Code Auditor",
-        "icon": "$(dashboard)"
-      },
-      {
         "command": "codeAuditor.gitStatus",
         "title": "Git Session Status",
         "category": "Code Auditor",
@@ -119,6 +113,18 @@
         "title": "Smart Git: Analyze Test Impact",
         "category": "Code Auditor",
         "icon": "$(beaker)"
+      },
+      {
+        "command": "codeAuditor.installGitHook",
+        "title": "Smart Git: Install Pre-commit Hook",
+        "category": "Code Auditor",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "codeAuditor.uninstallGitHook",
+        "title": "Smart Git: Uninstall Pre-commit Hook",
+        "category": "Code Auditor",
+        "icon": "$(shield)"
       },
       {
         "command": "codeAuditor.restartServer",
@@ -299,6 +305,12 @@
         "title": "Show Hardening Fix Diff",
         "category": "Code Auditor",
         "icon": "$(diff)"
+      },
+      {
+        "command": "codeAuditor.openCockpit",
+        "title": "Open Cockpit",
+        "category": "Code Auditor",
+        "icon": "$(layout-panel)"
       }
     ],
     "configuration": {
@@ -368,30 +380,9 @@
     "views": {
       "codeAuditorPanel": [
         {
-          "id": "codeAuditorIssues",
-          "name": "Issues",
-          "icon": "$(warning)"
-        },
-        {
-          "id": "codeAuditorTests",
-          "name": "Tests",
-          "icon": "$(beaker)"
-        },
-        {
-          "id": "codeAuditorSmartGit",
-          "name": "Smart Git",
-          "icon": "$(git-merge)"
-        },
-        {
-          "id": "codeAuditorHardening",
-          "name": "Hardening Agent",
-          "icon": "$(sparkle)"
-        },
-        {
-          "id": "codeAuditorChatSidebar",
-          "name": "Chat",
-          "type": "webview",
-          "icon": "$(comment-discussion)"
+          "id": "codeAuditorMain",
+          "name": "Code Auditor",
+          "type": "webview"
         }
       ]
     },
@@ -403,40 +394,8 @@
       }
     ],
     "menus": {
-      "view/title": [
-        {
-          "command": "codeAuditor.clearTestResults",
-          "when": "view == codeAuditorTests",
-          "group": "navigation"
-        },
-        {
-          "command": "codeAuditor.generateTests",
-          "when": "view == codeAuditorTests",
-          "group": "navigation"
-        },
-        {
-          "command": "codeAuditor.scanAllGitChecks",
-          "when": "view == codeAuditorSmartGit",
-          "group": "navigation"
-        }
-      ],
-      "view/item/context": [
-        {
-          "command": "codeAuditor.runTests",
-          "when": "view == codeAuditorTests && viewItem == testFile",
-          "group": "inline@1"
-        },
-        {
-          "command": "codeAuditor.generateTestsIncremental",
-          "when": "view == codeAuditorTests && viewItem == testFile",
-          "group": "inline@2"
-        },
-        {
-          "command": "codeAuditor.removeTestResult",
-          "when": "view == codeAuditorTests && viewItem == testFile",
-          "group": "context@1"
-        }
-      ],
+      "view/title": [],
+      "view/item/context": [],
       "commandPalette": [
         { "command": "codeAuditor.openWatchPanel" },
         { "command": "codeAuditor.openConsole" },
@@ -446,7 +405,6 @@
         { "command": "codeAuditor.startWatch" },
         { "command": "codeAuditor.stopWatch" },
         { "command": "codeAuditor.generateTests" },
-        { "command": "codeAuditor.openDashboard" },
         { "command": "codeAuditor.gitStatus" },
         { "command": "codeAuditor.scanAllGitChecks" },
         { "command": "codeAuditor.runImpactedTests" },
@@ -460,7 +418,8 @@
         { "command": "codeAuditor.askCurrentFile" },
         { "command": "codeAuditor.signIn" },
         { "command": "codeAuditor.signOut" },
-        { "command": "codeAuditor.authStatus" }
+        { "command": "codeAuditor.authStatus" },
+        { "command": "codeAuditor.openCockpit" }
       ],
       "editor/context": [
         {

@@ -79,9 +79,13 @@ function ActivePage() {
 
 function ThemeApplier() {
   const theme = useSettingsStore((s) => s.settings?.user?.theme ?? "dark");
+  const density = useSettingsStore((s) => s.settings?.user?.density ?? "comfortable");
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
+  useEffect(() => {
+    document.documentElement.setAttribute("data-density", density);
+  }, [density]);
   return null;
 }
 

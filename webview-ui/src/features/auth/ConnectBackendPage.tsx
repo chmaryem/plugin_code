@@ -6,9 +6,7 @@ import { useUiStore } from "../../store/uiStore";
 
 export function ConnectBackendPage() {
   const backendUrl = useSettingsStore((state) => state.backendUrl);
-  const authToken = useSettingsStore((state) => state.authToken);
   const setBackendUrl = useSettingsStore((state) => state.setBackendUrl);
-  const setAuthToken = useSettingsStore((state) => state.setAuthToken);
 
   const backendStatus = useBackendStore((state) => state.status);
   const health = useBackendStore((state) => state.health);
@@ -57,19 +55,6 @@ export function ConnectBackendPage() {
               className="w-full rounded-xl border border-caBorder bg-caBg px-4 py-3 text-sm text-white outline-none focus:border-caPrimary"
               value={backendUrl}
               onChange={(event) => setBackendUrl(event.target.value)}
-            />
-          </label>
-
-          <label className="block">
-            <span className="mb-2 block text-sm font-medium text-slate-300">
-              Auth Token
-            </span>
-            <input
-              type="password"
-              className="w-full rounded-xl border border-caBorder bg-caBg px-4 py-3 text-sm text-white outline-none focus:border-caPrimary"
-              placeholder="Optional for local mode"
-              value={authToken}
-              onChange={(event) => setAuthToken(event.target.value)}
             />
           </label>
 

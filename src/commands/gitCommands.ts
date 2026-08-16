@@ -16,7 +16,7 @@ import * as vscode from "vscode";
 import { BackendClient, CommitReadinessReport } from "../backendClient";
 import { SmartGitTreeProvider } from "../smartGitView";
 import { GitStateVersionTracker } from "../watch/GitStateVersionTracker";
-import { _smartGit, flash, getWorkspacePathOrWarn, getErrorMessage } from "./shared";
+import { _smartGit, _notif, flash, getWorkspacePathOrWarn, getErrorMessage } from "./shared";
 
 // ─── Helper : spinner dans la barre d'état pour les appels Git ────────────────
 
@@ -199,10 +199,37 @@ export function registerGitCommands(
   );
 
   // ── generateCommitMessage ──────────────────────────────────────────────────
+  // Reproduit la logique du hook Git : ne propose un message que si le commit
+  // n'est pas bloqué (pas de secret ni de conflit). Sinon, redirige vers le
+  // check concerné. C'est le même gating que pre-commit → prepare-commit-msg.
   context.subscriptions.push(
     vscode.commands.registerCommand("codeAuditor.generateCommitMessage", async () => {
       const projectPath = getWorkspacePathOrWarn();
       if (!projectPath) return;
+
+      // Gate : un secret ou un conflit doit être résolu AVANT de générer.
+      const secretsBlock   = lastReadiness?.checks?.secrets?.blocking;
+      const conflictsBlock = lastReadiness?.checks?.conflicts?.blocking;
+      if (secretsBlock || conflictsBlock) {
+        const which = secretsBlock ? "secrets" : "merge conflicts";
+        const cmd   = secretsBlock ? "codeAuditor.scanSecrets" : "codeAuditor.gitConflicts";
+        const pick  = await vscode.window.showQuickPick(
+          [
+            { label: `$(error) Resolve ${which} first`, action: "resolve" },
+            { label: "$(git-commit) Generate anyway", action: "force" },
+          ],
+          {
+            title:       "Code Auditor — Commit blocked",
+            placeHolder: `Cannot prepare a commit message while ${which} are staged`,
+          },
+        ) as { action?: string } | undefined;
+        if (!pick) return;
+        if (pick.action === "resolve") {
+          await vscode.commands.executeCommand(cmd);
+          return;
+        }
+        // action === "force" → on continue malgré tout.
+      }
 
       try {
         await vscode.window.withProgress(
@@ -230,17 +257,24 @@ export function registerGitCommands(
             const edited = await vscode.window.showInputBox({
               title:          "Code Auditor — AI Commit Message",
               value:          msg,
-              placeHolder:    "Edit the commit message, then press Enter to copy",
-              prompt:         "Press Enter to copy to clipboard  ·  Esc to cancel",
+              placeHolder:    "Edit the message, then press Enter to set it in Source Control",
+              prompt:         "Enter → set in Source Control  ·  Esc to cancel",
               ignoreFocusOut: true,
             });
-            if (edited !== undefined) {
-              await vscode.env.clipboard.writeText(edited);
-              flash("$(check) Commit message copied to clipboard.");
+            if (edited !== undefined && edited.trim()) {
+              const injected = gitTracker?.setCommitMessage(edited.trim()) ?? false;
+              if (injected) {
+                flash("$(check) Message set in Source Control — review and commit.", 5000);
+                await vscode.commands.executeCommand("workbench.view.scm");
+              } else {
+                await vscode.env.clipboard.writeText(edited.trim());
+                flash("$(check) Commit message copied to clipboard.");
+              }
             }
           },
         );
       } catch (error: unknown) {
+        logErr("generateCommitMessage", error);
         flash(`$(error) Commit message failed: ${getErrorMessage(error)}`, 6000);
       }
     }),
@@ -345,6 +379,7 @@ export function registerGitCommands(
 
         const n = findings.length;
         _smartGit?.setSecrets(n, scanned);
+        _notif?.pushSecret(`${n} secret${n > 1 ? "s" : ""} in staged files`, n);
         secretScanBar.text            = `$(shield) ${n} secret${n > 1 ? "s" : ""} in staged files`;
         secretScanBar.backgroundColor = new vscode.ThemeColor("statusBarItem.errorBackground");
         secretScanBar.tooltip         = new vscode.MarkdownString(
@@ -910,6 +945,90 @@ export function registerGitCommands(
     }),
   );
 
+  // ── Git Hook management ────────────────────────────────────────────────────
+
+  const checkHookStatus = async (): Promise<void> => {
+    const projectPath = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    if (!projectPath || !smartGitProvider) return;
+    try {
+      const res = await client.gitHookStatus(projectPath);
+      smartGitProvider.setHookInstalled(res.installed);
+    } catch {
+      // silent — hook status is best-effort
+    }
+  };
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("codeAuditor.installGitHook", async () => {
+      const projectPath = getWorkspacePathOrWarn();
+      if (!projectPath) return;
+      try {
+        await withGitProgress(
+          "$(loading~spin) Installing git hooks…",
+          () => client.installGitHook(projectPath),
+        );
+        smartGitProvider?.setHookInstalled(true);
+        flash("$(shield) Git hooks installed — commits are now protected (Strict ON)", 6000);
+      } catch (error: unknown) {
+        flash(`$(error) Hook install failed: ${getErrorMessage(error)}`, 6000);
+      }
+    }),
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("codeAuditor.uninstallGitHook", async () => {
+      const projectPath = getWorkspacePathOrWarn();
+      if (!projectPath) return;
+      const confirm = await vscode.window.showWarningMessage(
+        "Uninstall Code Auditor git hooks? Commits will no longer be checked.",
+        { modal: true },
+        "Uninstall",
+      );
+      if (confirm !== "Uninstall") return;
+      try {
+        await withGitProgress(
+          "$(loading~spin) Uninstalling git hooks…",
+          () => client.uninstallGitHook(projectPath),
+        );
+        smartGitProvider?.setHookInstalled(false);
+        flash("$(info) Git hooks uninstalled", 4000);
+      } catch (error: unknown) {
+        flash(`$(error) Hook uninstall failed: ${getErrorMessage(error)}`, 6000);
+      }
+    }),
+  );
+
+  // ── Hook block signal watcher ──────────────────────────────────────────────
+  {
+    const wf = vscode.workspace.workspaceFolders?.[0];
+    if (wf) {
+      const blockWatcher = vscode.workspace.createFileSystemWatcher(
+        new vscode.RelativePattern(wf, ".git/codeaudit_block.json"),
+      );
+      const onBlockSignal = async (): Promise<void> => {
+        const blockUri = vscode.Uri.joinPath(wf.uri, ".git", "codeaudit_block.json");
+        try {
+          const raw  = await vscode.workspace.fs.readFile(blockUri);
+          const data = JSON.parse(Buffer.from(raw).toString("utf-8")) as {
+            reason: string; score: number; critical: number; timestamp: string;
+          };
+          smartGitProvider?.setHookBlock(data);
+          const isSecret = data.reason.includes("secret");
+          flash(
+            isSecret
+              ? `$(shield) COMMIT BLOQUÉ — secret détecté dans les fichiers stagés`
+              : `$(error) COMMIT BLOQUÉ — score ${data.score} ≥ 35 · ${data.critical} CRITICAL · corrigez avant de committer`,
+            9000,
+          );
+        } catch { /* lecture échouée — ignore */ }
+      };
+      blockWatcher.onDidCreate(onBlockSignal);
+      blockWatcher.onDidChange(onBlockSignal);
+      blockWatcher.onDidDelete(() => smartGitProvider?.clearHookBlock());
+      context.subscriptions.push(blockWatcher);
+    }
+  }
+
   // ── Auto-scan debounced sur changement d'état Git (stage/unstage/commit) ────
   if (gitTracker) {
     let debounce: ReturnType<typeof setTimeout> | undefined;
@@ -949,5 +1068,8 @@ export function registerGitCommands(
     } else {
       smartGitProvider?.setGitAvailable(false);
     }
+
+    // Hook status check — best-effort, non-blocking.
+    setTimeout(() => void checkHookStatus(), 2000);
   }
 }

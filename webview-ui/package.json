@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "build:cockpit": "vite build --mode cockpit",
     "lint": "eslint .",
     "preview": "vite preview"
   },

@@ -1,13 +1,10 @@
 import {
   Bot,
   ChevronRight,
-  Database,
   GitBranch,
   Globe,
-  Layers,
   Lock,
   Palette,
-  Rocket,
 } from "lucide-react";
 import type { SettingsSection } from "../../../store/settingsStore";
 
@@ -19,14 +16,11 @@ interface NavItem {
 }
 
 const NAV: NavItem[] = [
-  { section: "overview",  label: "Overview",       icon: Globe,      description: "System status" },
+  { section: "overview",  label: "Overview",       icon: Globe,      description: "Status & storage" },
   { section: "ai",        label: "AI Behavior",    icon: Bot,        description: "ChatAgent config" },
-  { section: "git",       label: "GitHub & Git",   icon: GitBranch,  description: "Repository context" },
-  { section: "cicd",      label: "CI/CD",          icon: Rocket,     description: "Pipeline config" },
-  { section: "storage",   label: "Storage",        icon: Database,   description: "PostgreSQL & Redis" },
-  { section: "security",  label: "Security",       icon: Lock,       description: "Sessions & auth" },
+  { section: "git",       label: "GitHub & CI/CD", icon: GitBranch,  description: "Repos, pipelines, secrets" },
+  { section: "security",  label: "Security",       icon: Lock,       description: "Session & maintenance" },
   { section: "ui",        label: "UI Preferences", icon: Palette,    description: "Appearance" },
-  { section: "advanced",  label: "Advanced",       icon: Layers,     description: "Danger zone" },
 ];
 
 interface Props {

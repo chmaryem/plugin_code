@@ -8,6 +8,10 @@ export interface CiAnalyzeRequest {
   pr_number?: number;
   branch?: string;
   project_key?: string;
+  /** Target a specific GitHub Actions job's logs instead of the whole run. */
+  job_id?: string;
+  /** Real job/stage name — overrides auto-detection in the LLM prompt. */
+  stage_failed?: string;
 }
 
 export interface CdScoreRequest {
@@ -41,6 +45,9 @@ export interface CiAnalyzeResponse {
   failure_type:       string;
   stage_failed:       string;
   root_cause:         string;
+  suggested_fix:      string;
+  analysis_source:    string;   // "redis_cache" | "llm_analysis" | "none"
+  confidence:         number;
   pr_number:          number | null;
   comment_posted:     boolean;
   notification_level: string;
@@ -54,6 +61,55 @@ export interface CdScoreResponse {
   blocking_reasons: string[];
   warnings:         string[];
   elapsed_seconds:  number;
+  details:          Record<string, unknown>;
+}
+
+// ── CD Analyze (on-demand CDGraph preview) ────────────────────────────────────
+// workflow_dispatch never satisfies the generated publish/deploy jobs'
+// `event_name == 'push'` condition, so the automatic CDGraph trigger (via
+// CIPoller reacting to a real publish/deploy job) is unreachable from the
+// dashboard. This calls the full CDGraph directly, in preview mode (no Redis
+// persistence, no PR comment — see cd_graph.py's dry_run).
+
+export interface CdAnalyzeRequest {
+  repo:        string;
+  sha?:        string;
+  pr_number?:  number;
+  branch?:     string;
+  project_key?: string;
+  environment?: string;
+  run_id?:     string;
+}
+
+export interface CdAnalyzeResponse {
+  readiness_score:            number;
+  readiness_verdict:          string;
+  readiness_blocking_reasons: string[];
+  readiness_warnings:         string[];
+  readiness_components:       Record<string, number>;
+  env_state:                  Record<string, unknown>;
+  last_ok_deploy:              Record<string, unknown>;
+  monitor_grade:               string;
+  monitor_availability:        number;
+  monitor_avg_latency_ms:      number;
+  monitor_issues:              string[];
+  deploy_failure_reason:       string;
+  deploy_suggested_fix:        string;
+  rollback_available:          boolean;
+  rollback_command:            string;
+  rollback_risk:               string;
+  rollback_risk_reasons:       string[];
+  report_markdown:             string;
+  notification_level:          string;
+  dry_run:                     boolean;
+  elapsed_seconds:             number;
+}
+
+export function cdAnalyze(req: CdAnalyzeRequest): Promise<CdAnalyzeResponse> {
+  return apiFetch<CdAnalyzeResponse>("/api/cd/analyze", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
 }
 
 export interface CdStatusResponse {
@@ -95,6 +151,30 @@ export interface OpenPRResponse {
   elapsed_seconds: number;
 }
 
+// ── Merge PR (real GitHub merge) ──────────────────────────────────────────────
+// The only way to satisfy the generated publish/deploy jobs' `event_name ==
+// 'push'` condition — workflow_dispatch (how the dashboard triggers
+// pipelines) never does. See cd_graph.py / workflow_generator.py.
+
+export interface MergePrRequest {
+  repo:      string;
+  pr_number: number;
+}
+
+export interface MergePrResponse {
+  merged:      boolean;
+  sha:         string;
+  message:     string;
+  actions_url: string;
+}
+
+export function mergePr(req: MergePrRequest): Promise<MergePrResponse> {
+  return apiFetch<MergePrResponse>("/api/ci/merge-pr", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
 // ── Declare Pipeline types ────────────────────────────────────────────────────
 
 export interface CiDeclareRequest {
@@ -114,11 +194,23 @@ export interface CiDeclareResponse {
   elapsed_seconds: number;
 }
 
-export interface CiJobStatus {
+export interface CiJobStep {
   name:       string;
   status:     string;       // queued | in_progress | completed
   conclusion: string | null;
-  step_id:    string;       // PipelineStepId
+  number:     number;
+}
+
+export interface CiJobStatus {
+  id:          string;
+  name:        string;
+  status:      string;      // queued | in_progress | completed
+  conclusion:  string | null;
+  step_id:     string;      // PipelineStepId
+  html_url:    string;      // link to the job on GitHub Actions
+  duration_s:  number;      // real duration in seconds (0 if not completed)
+  steps:       CiJobStep[]; // individual steps within the job
+  failed_step: string;      // name of the first step that failed (empty if none)
 }
 
 export interface CiRunStatusResponse {

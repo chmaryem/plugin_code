@@ -74,7 +74,7 @@ export function registerCommands(
   context.subscriptions.push(testStatusBar);
 
   // ── 2. Initialize shared dependencies (live bindings) ────────────────────
-  setSharedDeps(statusBar, testTree, testStatusBar, smartGit);
+  setSharedDeps(statusBar, testTree, testStatusBar, smartGit, options.notifProvider);
 
   // ── 3. Create and wire the WatchController ───────────────────────────────
   const watchController = createAndWireWatchController({
@@ -130,4 +130,28 @@ export function registerCommands(
   registerFixCommands(context, client, watchInlineManager);
 
   registerChatCommands(context, client);
+
+  // ── 6. Optimistic issue resolution ────────────────────────────────────────
+  // When a fix is successfully applied, drop the resolved issue from the Issues
+  // panel + status-bar total immediately, so an applied fix is reflected as
+  // resolved without waiting for the save-triggered re-scan (which reconciles
+  // the list authoritatively afterwards). Invoked by handleFixSuccess.
+  context.subscriptions.push(
+    vscode.commands.registerCommand(
+      "codeAuditor.resolveIssueOptimistic",
+      (filePath?: string, issue?: { id?: string; line?: number | null; message?: string }) => {
+        if (!filePath || !issue) return;
+
+        watchController.getState().resolveIssue(filePath, issue);
+        treeProvider.resolveIssue(filePath, issue);
+
+        const state       = watchController.getState();
+        const total       = state.getTotalIssueCount();
+        const hasCritical = [...state.getIssuesByFile().values()]
+          .flat()
+          .some((i) => i.severity === "critical" || i.severity === "error");
+        statusBar.setWatchingWithCount(total, hasCritical);
+      },
+    ),
+  );
 }

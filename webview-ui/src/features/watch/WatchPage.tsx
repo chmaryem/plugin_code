@@ -1,12 +1,13 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
-  Copy,
   ExternalLink,
   Eye,
   Loader2,
   LockKeyhole,
   LogIn,
+  RefreshCw,
 } from "lucide-react";
 import { useAuthStore } from "../../store/authStore";
 import { useSettingsStore } from "../../store/settingsStore";
@@ -14,6 +15,15 @@ import { authApi } from "../../api/authApi";
 
 // publisher.name from the extension manifest → the vscode:// deep-link authority.
 const EXT_ID = "code-auditor.code-auditor-vscode";
+const POLL_MS = 2000;
+
+type ConnState = "idle" | "minting" | "waiting" | "connected" | "expired" | "error";
+
+function fmtSeconds(total: number): string {
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
 
 export function WatchPage() {
   const status = useAuthStore((s) => s.status);
@@ -21,40 +31,69 @@ export function WatchPage() {
   const bootstrap = useAuthStore((s) => s.bootstrap);
   const backendUrl = useSettingsStore((s) => s.backendUrl);
 
-  const [message, setMessage] = useState("");
-  const [opening, setOpening] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [conn, setConn] = useState<ConnState>("idle");
+  const [secondsLeft, setSecondsLeft] = useState(0);
+  const [ttl, setTtl] = useState(0);
+  const [errorMsg, setErrorMsg] = useState("");
 
-  const installCommand = "code --install-extension code-auditor-ai.watch-mode.vsix";
+  const timersRef = useRef<{ poll?: number; tick?: number }>({});
+
+  const clearTimers = useCallback(() => {
+    if (timersRef.current.poll) window.clearInterval(timersRef.current.poll);
+    if (timersRef.current.tick) window.clearInterval(timersRef.current.tick);
+    timersRef.current = {};
+  }, []);
 
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
 
+  // Stop polling when the page unmounts.
+  useEffect(() => clearTimers, [clearTimers]);
+
   async function openInVsCode() {
-    setOpening(true);
-    setMessage("");
+    clearTimers();
+    setConn("minting");
+    setErrorMsg("");
     try {
-      const { pairing_token } = await authApi.createPairingToken();
+      const { pairing_token, expires_in } = await authApi.createPairingToken();
       const url =
         `vscode://${EXT_ID}/auth?token=${encodeURIComponent(pairing_token)}` +
         `&backend=${encodeURIComponent(backendUrl)}`;
-      setMessage("Opening VS Code… approve the prompt, then pick your project folder when VS Code asks.");
+
+      setTtl(expires_in);
+      setSecondsLeft(expires_in);
+      setConn("waiting");
+      const deadline = Date.now() + expires_in * 1000;
+
+      timersRef.current.tick = window.setInterval(() => {
+        setSecondsLeft(Math.max(0, Math.round((deadline - Date.now()) / 1000)));
+      }, 1000);
+
+      timersRef.current.poll = window.setInterval(async () => {
+        try {
+          const { status: pairing } = await authApi.pairingStatus(pairing_token);
+          if (pairing === "redeemed") {
+            clearTimers();
+            setConn("connected");
+          } else if (pairing === "expired") {
+            clearTimers();
+            setConn("expired");
+          }
+        } catch {
+          // Transient network error — keep polling until the token deadline.
+          if (Date.now() > deadline) {
+            clearTimers();
+            setConn("expired");
+          }
+        }
+      }, POLL_MS);
+
       window.location.href = url;
     } catch {
-      setMessage("Could not create a pairing token. Please sign in again on the dashboard.");
-    } finally {
-      setOpening(false);
-    }
-  }
-
-  async function copyCommand() {
-    try {
-      await navigator.clipboard.writeText(installCommand);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    } catch {
-      setMessage("Could not copy command. Please copy it manually.");
+      clearTimers();
+      setConn("error");
+      setErrorMsg("Could not create a pairing token. Please sign in again on the dashboard.");
     }
   }
 
@@ -115,6 +154,91 @@ export function WatchPage() {
     );
   }
 
+  const statusChip = (() => {
+    switch (conn) {
+      case "minting":
+        return (
+          <span className="inline-flex items-center gap-2 text-caInfo">
+            <Loader2 size={16} className="animate-spin" /> Creating pairing link…
+          </span>
+        );
+      case "waiting":
+        return (
+          <span className="inline-flex items-center gap-2 text-caInfo">
+            <Loader2 size={16} className="animate-spin" /> Waiting for VS Code… ({fmtSeconds(secondsLeft)})
+          </span>
+        );
+      case "connected":
+        return (
+          <span className="inline-flex items-center gap-2 text-caSuccess">
+            <CheckCircle2 size={16} /> Connected to VS Code
+          </span>
+        );
+      case "expired":
+        return (
+          <span className="inline-flex items-center gap-2 text-amber-400">
+            <AlertTriangle size={16} /> Pairing link expired
+          </span>
+        );
+      case "error":
+        return (
+          <span className="inline-flex items-center gap-2 text-red-400">
+            <AlertTriangle size={16} /> Connection error
+          </span>
+        );
+      default:
+        return (
+          <span className="inline-flex items-center gap-2 text-slate-400">
+            <CheckCircle2 size={16} className="text-caSuccess" /> Signed in — ready to connect
+          </span>
+        );
+    }
+  })();
+
+  // Live progress: each step is "done" | "active" | "failed" | "todo".
+  const steps: { label: string; detail: string; state: "done" | "active" | "failed" | "todo" }[] = [
+    {
+      label: "Pairing link created",
+      detail:
+        conn === "waiting" || conn === "connected"
+          ? `Single-use link, valid ${fmtSeconds(ttl)}`
+          : "A single-use, short-lived link is minted for your account.",
+      state:
+        conn === "minting"
+          ? "active"
+          : conn === "waiting" || conn === "connected" || conn === "expired"
+            ? "done"
+            : "todo",
+    },
+    {
+      label: "VS Code redeems the link",
+      detail:
+        conn === "waiting"
+          ? `Waiting for the extension… expires in ${fmtSeconds(secondsLeft)}`
+          : conn === "expired"
+            ? "The link expired before VS Code redeemed it."
+            : "VS Code opens and the extension exchanges the link for your session.",
+      state:
+        conn === "waiting"
+          ? "active"
+          : conn === "connected"
+            ? "done"
+            : conn === "expired"
+              ? "failed"
+              : "todo",
+    },
+    {
+      label: "Watch mode starts",
+      detail:
+        conn === "connected"
+          ? "Pick your project folder in VS Code — Watch mode starts on it."
+          : "You pick your project folder in VS Code and Watch mode starts on it.",
+      state: conn === "connected" ? "done" : "todo",
+    },
+  ];
+
+  const showTroubleshooting = conn === "waiting" && ttl - secondsLeft > 15;
+
   return (
     <Shell>
       <section className="relative overflow-hidden rounded-[2rem] border border-caBorder bg-caSurface p-8 shadow-2xl shadow-black/30">
@@ -141,10 +265,7 @@ export function WatchPage() {
 
       <section className="mt-6 grid gap-6 lg:grid-cols-[1fr_360px]">
         <div className="rounded-3xl border border-caBorder bg-caSurface p-6">
-          <div className="flex items-center gap-2 text-sm font-black text-white">
-            <CheckCircle2 size={16} className="text-caSuccess" />
-            Authorized
-          </div>
+          <div className="text-sm font-black">{statusChip}</div>
 
           <h2 className="mt-4 text-xl font-black text-white">Open your project in VS Code</h2>
           <p className="mt-2 text-sm leading-6 text-slate-400">
@@ -153,54 +274,95 @@ export function WatchPage() {
             no path to type — and Watch mode starts automatically.
           </p>
 
-          <div className="mt-4 grid gap-3 md:grid-cols-2">
+          <div className="mt-4">
             <button
               onClick={openInVsCode}
-              disabled={opening}
-              className="flex items-center justify-center gap-2 rounded-2xl bg-caPrimary px-5 py-3 text-sm font-black text-white hover:brightness-110 disabled:opacity-60"
+              disabled={conn === "minting"}
+              className="flex w-full items-center justify-center gap-2 rounded-2xl bg-caPrimary px-5 py-3 text-sm font-black text-white hover:brightness-110 disabled:opacity-60 md:w-auto"
             >
-              {opening ? (
+              {conn === "minting" ? (
                 <Loader2 size={16} className="animate-spin" />
+              ) : conn === "expired" || conn === "error" ? (
+                <RefreshCw size={16} />
               ) : (
                 <ExternalLink size={16} />
               )}
-              Open & connect VS Code
-            </button>
-
-            <button
-              onClick={copyCommand}
-              className="flex items-center justify-center gap-2 rounded-2xl border border-caBorder bg-caSurface2 px-5 py-3 text-sm font-black text-white hover:border-caInfo/40"
-            >
-              <Copy size={16} />
-              {copied ? "Copied" : "Copy install command"}
+              {conn === "expired" || conn === "error"
+                ? "Generate a new link"
+                : "Open & connect VS Code"}
             </button>
           </div>
 
-          {message ? (
+          {conn === "connected" ? (
+            <div className="mt-5 rounded-2xl border border-caSuccess/30 bg-caSuccess/10 p-4 text-sm text-caSuccess">
+              VS Code is connected. Pick your project folder in VS Code if it is asking — Watch mode
+              starts on it automatically.
+            </div>
+          ) : null}
+
+          {conn === "expired" ? (
+            <div className="mt-5 rounded-2xl border border-amber-400/30 bg-amber-400/10 p-4 text-sm text-amber-300">
+              The pairing link expired before VS Code redeemed it. Generate a new link and try
+              again — the Code Auditor extension must be installed in VS Code.
+            </div>
+          ) : null}
+
+          {showTroubleshooting ? (
             <div className="mt-5 rounded-2xl border border-caInfo/30 bg-caInfo/10 p-4 text-sm text-caInfo">
-              {message}
+              Nothing happening in VS Code? Make sure the Code Auditor extension is installed and
+              approve the &ldquo;Open URI&rdquo; prompt if VS Code shows one.
+            </div>
+          ) : null}
+
+          {errorMsg ? (
+            <div className="mt-5 rounded-2xl border border-red-400/30 bg-red-400/10 p-4 text-sm text-red-300">
+              {errorMsg}
             </div>
           ) : null}
         </div>
 
         <aside className="space-y-6">
           <div className="rounded-3xl border border-caInfo/30 bg-caInfo/10 p-6">
-            <h3 className="text-lg font-black text-white">How the handoff works</h3>
-            <ol className="mt-3 space-y-2 text-sm leading-6 text-slate-300">
-              <li>1. Dashboard mints a 90-second pairing token.</li>
-              <li>2. VS Code opens via <code className="text-caInfo">vscode://</code> with the token.</li>
-              <li>3. The extension redeems it and stores your session securely.</li>
-              <li>4. Pick your project folder — Watch mode starts on it.</li>
+            <h3 className="text-lg font-black text-white">Connection status</h3>
+            <ol className="mt-4 space-y-4">
+              {steps.map((step, i) => (
+                <li key={step.label} className="flex items-start gap-3">
+                  <span
+                    className={
+                      "mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-xs font-black " +
+                      (step.state === "done"
+                        ? "bg-caSuccess/20 text-caSuccess"
+                        : step.state === "active"
+                          ? "bg-caInfo/20 text-caInfo"
+                          : step.state === "failed"
+                            ? "bg-amber-400/20 text-amber-400"
+                            : "bg-white/5 text-slate-500")
+                    }
+                  >
+                    {step.state === "done" ? (
+                      <CheckCircle2 size={14} />
+                    ) : step.state === "active" ? (
+                      <Loader2 size={14} className="animate-spin" />
+                    ) : step.state === "failed" ? (
+                      <AlertTriangle size={14} />
+                    ) : (
+                      i + 1
+                    )}
+                  </span>
+                  <div>
+                    <div
+                      className={
+                        "text-sm font-bold " +
+                        (step.state === "todo" ? "text-slate-400" : "text-white")
+                      }
+                    >
+                      {step.label}
+                    </div>
+                    <div className="mt-0.5 text-xs leading-5 text-slate-400">{step.detail}</div>
+                  </div>
+                </li>
+              ))}
             </ol>
-          </div>
-
-          <div className="rounded-3xl border border-caBorder bg-caSurface p-6">
-            <h3 className="text-lg font-black text-white">Install command</h3>
-            <div className="mt-4 rounded-2xl border border-caBorder bg-black/30 p-4">
-              <code className="block break-words font-mono text-xs leading-6 text-caSuccess">
-                {installCommand}
-              </code>
-            </div>
           </div>
         </aside>
       </section>

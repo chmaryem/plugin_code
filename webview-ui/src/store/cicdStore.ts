@@ -1,6 +1,7 @@
 import { create } from "zustand";
-import { ciDeclare, ciRunStatus, cdScore, fetchOpenPRs, generateFiles, openPR, listGithubRepos, setActiveRepo, getActiveRepo, getGithubStatus, startGithubOAuth } from "../api/ciApi";
-import type { CdScoreResponse, GeneratedFile, GithubRepoItem, OpenPrItem, ProjectDetection } from "../api/ciApi";
+import { ciAnalyze, ciDeclare, ciRunStatus, cdScore, cdAnalyze, mergePr, fetchOpenPRs, generateFiles, openPR, listGithubRepos, setActiveRepo, getActiveRepo, getGithubStatus, startGithubOAuth } from "../api/ciApi";
+import type { CdScoreResponse, CdAnalyzeResponse, MergePrResponse, GeneratedFile, GithubRepoItem, OpenPrItem, ProjectDetection, CiJobStatus as RawCiJobStatus } from "../api/ciApi";
+import { useSettingsStore } from "./settingsStore";
 
 export type { OpenPrItem };
 
@@ -22,15 +23,50 @@ export type PipelineStepId =
   | "docker"
   | "deploy";
 
+export type IssueCategory =
+  | "build"      // compile/test failures — GitHub Actions logs
+  | "quality"    // SonarCloud quality gate
+  | "test"       // test coverage — SonarCloud metrics
+  | "security"   // CodeQL / Trivy
+  | "docker"     // Docker build/publish
+  | "approval"   // PR review status
+  | "deploy";    // migration risk, changeset, CD gates
+
+export interface IssueAnalysis {
+  root_cause:    string;
+  suggested_fix: string;
+  source:        "redis_cache" | "llm_analysis" | "none";
+  confidence:    number;
+  /** Real GitHub Actions job name the analysis was actually run against —
+   *  shown to the user so a security issue with several failing jobs
+   *  doesn't leave ambiguity about which one was analyzed. */
+  analyzedJob?:  string;
+}
+
 export interface PipelineIssue {
-  id: string;
-  stepId: PipelineStepId;
-  title: string;
-  severity: "critical" | "high" | "medium" | "low";
-  location: string;
-  description: string;
-  fixMessage: string;
-  applied: boolean;
+  id:          string;
+  stepId:      PipelineStepId;
+  category:    IssueCategory;
+  title:       string;
+  severity:    "critical" | "high" | "medium" | "low";
+  location:    string;       // source label shown in the header chip
+  description: string;       // contextual — always distinct from title
+  fixMessage:  string;
+  evidence:    string[];     // real metric values / counts from scorer details
+  source:      string;       // "GitHub Actions" | "SonarCloud" | "CodeQL + Trivy" | "GitHub PR" | "CDGraph"
+  logsUrl?:    string;       // direct link to the GitHub Actions job that failed
+  prUrl?:      string;       // direct link to the GitHub PR
+  /** Real GitHub Actions job id/name this issue is tied to — passed to
+   *  /api/ci/analyze so root-cause analysis targets the right job's logs
+   *  instead of an auto-detected (possibly wrong) one. */
+  jobId?:      string;
+  jobName?:    string;
+  /** true when backend analysis result has been received */
+  applied:     boolean;
+  /** true while /api/ci/analyze is in-flight */
+  analysing?:  boolean;
+  /** result from PipelineFailureAnalyzer */
+  analysis?:   IssueAnalysis;
 }
 
 export interface StepSubScore {
@@ -40,10 +76,49 @@ export interface StepSubScore {
   pct:   number;
 }
 
+export interface JobStepDetail {
+  name:       string;
+  status:     string;
+  conclusion: string | null;
+  number:     number;
+}
+
+/**
+ * One real GitHub Actions job's breakdown. A single dashboard step (e.g.
+ * "Security Scan") can map to several real jobs (CodeQL + Dependency Scan +
+ * Trivy) — each is kept here individually so none of them is silently
+ * dropped behind another when they're aggregated onto one card.
+ */
+export interface SubJobDetail {
+  /** Numeric GitHub Actions job id — used to target this exact job for a
+   *  scoped root-cause analysis instead of guessing from the whole run. */
+  jobId?:      string;
+  name:        string;
+  status:      string;
+  conclusion:  string | null;
+  jobSteps:    JobStepDetail[];
+  failedStep?: string;
+  htmlUrl?:    string;
+}
+
 export interface StepDetails {
-  subScores: StepSubScore[];
-  blockers:  string[];
-  warnings:  string[];
+  subScores:   StepSubScore[];
+  blockers:    string[];
+  warnings:    string[];
+  /** Individual steps within the GitHub Actions job (from polling) — only set
+   *  when this step maps to a single real job. */
+  jobSteps?:   JobStepDetail[];
+  /** Name of the first step that failed, if any (single-job steps only) */
+  failedStep?: string;
+  /** Direct link to the job on GitHub Actions (single-job steps only) */
+  htmlUrl?:    string;
+  /** Numeric GitHub Actions job id for this step (single-job steps only) */
+  jobId?:      string;
+  /** Real GitHub Actions job name for this step (single-job steps only) */
+  jobName?:    string;
+  /** Set instead of jobSteps/failedStep/htmlUrl when this step maps to
+   *  multiple real GitHub Actions jobs — one entry per job. */
+  subJobs?:    SubJobDetail[];
 }
 
 export interface PipelineStep {
@@ -98,8 +173,25 @@ export interface CiCdState {
   /** Active GitHub Actions run (set after Declare Pipeline) */
   activeRunId:  string | null;
   activeRunUrl: string;
+  /** Last run id seen — survives after the run finishes, so cd/score can
+   *  analyze the exact run the dashboard just showed (not a stale push run). */
+  lastRunId:    string | null;
   /** true while polling the run status */
   pollingRun:   boolean;
+
+  /** On-demand CDGraph preview (readiness + health + rollback) — see
+   *  analyzeDeployment(). Independent of the Deploy Readiness card, which
+   *  only calls CDReleaseScorer directly (no health-check, no LLM failure
+   *  analysis, no rollback advice). */
+  cdAnalyzing:   boolean;
+  cdPreview:     CdAnalyzeResponse | null;
+  cdPreviewError: string;
+
+  /** Real GitHub merge of the selected PR into main — see mergePullRequest().
+   *  Only meaningful once the polled GitHub Actions jobs finish clean. */
+  merging:      boolean;
+  mergeResult:  MergePrResponse | null;
+  mergeError:   string;
 
   setRepoUrl: (url: string) => void;
   setBranch: (branch: string) => void;
@@ -116,7 +208,7 @@ export interface CiCdState {
   declarePipeline: () => Promise<void>;
   analyzePipeline: () => Promise<void>;
   openPullRequest: () => Promise<void>;
-  applyFix: (issueId: string) => void;
+  analyzeIssue: (issueId: string) => Promise<void>;
   resetPipeline: () => void;
   /** Load open PRs for the selected repo */
   fetchOpenPrs: () => Promise<void>;
@@ -124,6 +216,10 @@ export interface CiCdState {
   pickPr: (pr: OpenPrItem | null) => void;
   /** Poll the active GitHub Actions run once and update steps */
   pollRunStatus: () => Promise<void>;
+  /** Run the full CDGraph as an on-demand, side-effect-free preview */
+  analyzeDeployment: () => Promise<void>;
+  /** Real GitHub merge of the selected PR into main (squash) */
+  mergePullRequest: () => Promise<void>;
 }
 
 // ── Backend component weights (mirrors cd_release_scorer.py WEIGHTS) ──────────
@@ -140,6 +236,18 @@ const COMP_MAX: Record<string, number> = {
 };
 
 // ── Pure mapping helpers ───────────────────────────────────────────────────────
+
+/** SonarCloud project_key lives in Settings (CI/CD section) — read it there
+ *  instead of duplicating it. Without it, /cd/score and /cd/analyze can
+ *  never resolve real SonarCloud data (falls back to "not configured"). */
+async function resolveSonarProjectKey(): Promise<string> {
+  let settingsState = useSettingsStore.getState();
+  if (!settingsState.settings) {
+    await settingsState.loadSettings();
+    settingsState = useSettingsStore.getState();
+  }
+  return settingsState.settings?.cicd?.sonar_project_key ?? "";
+}
 
 function extractRepoName(url: string): string {
   const m = url.trim().replace(/\.git$/, "").match(/github\.com\/([^/]+)\/([^/]+)/);
@@ -168,61 +276,315 @@ function mapVerdict(v: string): CiCdState["verdict"] {
   return "NOT_READY";
 }
 
-/** Infers the most relevant UI step from a blocking_reason / warning string. */
-function reasonToStepId(reason: string): PipelineStepId {
+// ── Issue classification helpers ───────────────────────────────────────────────
+
+/** Stable hash of a string — content-based issue IDs that survive re-analyses. */
+function hashStr(s: string): string {
+  let h = 0;
+  for (let i = 0; i < s.length; i++) {
+    h = (Math.imul(31, h) + s.charCodeAt(i)) | 0;
+  }
+  return Math.abs(h).toString(36);
+}
+
+/** Classify the problem category from the scorer reason string. */
+function classifyCategory(reason: string): IssueCategory {
   const r = reason.toLowerCase();
   if (r.includes("ci build") || r.includes("build failed") || r.includes("build or not found")) return "build";
-  if (r.includes("sonar") || r.includes("quality gate"))                                         return "sonar";
-  if (r.includes("coverage"))                                                                     return "sonar";
+  // Coverage must be checked before the generic "sonar" match — messages
+  // like "Test coverage unknown — SonarCloud analysis did not complete"
+  // mention both, and coverage is the more specific signal here.
+  if (r.includes("coverage"))                             return "test";
+  if (r.includes("sonar") || r.includes("quality gate")) return "quality";
   if (r.includes("security") || r.includes("cve") || r.includes("vuln") ||
-      r.includes("codeql") || r.includes("trivy"))                                               return "security";
+      r.includes("codeql") || r.includes("trivy"))        return "security";
+  if (r.includes("docker") || r.includes("publish") || r.includes("container")) return "docker";
   if (r.includes("approval") || r.includes("review") || r.includes("no pr") ||
-      r.includes("pr #"))                                                                         return "connect";
-  if (r.includes("migration") || r.includes("changeset") ||
-      r.includes("files changed") || r.includes("large"))                                        return "deploy";
+      r.includes("pr #"))                                  return "approval";
   return "deploy";
 }
 
+/** Map category → pipeline step card (determines which card highlights). */
+function categoryToStepId(cat: IssueCategory): PipelineStepId {
+  switch (cat) {
+    case "build":    return "build";
+    case "quality":  return "sonar";
+    case "test":     return "sonar";
+    case "security": return "security";
+    case "docker":   return "docker";
+    case "approval": return "deploy";  // PR approval is a deploy gate, not a connection issue
+    case "deploy":   return "deploy";
+  }
+}
+
+/** Human-readable source label for the issue chip. */
+function categoryToSource(cat: IssueCategory): string {
+  switch (cat) {
+    case "build":    return "GitHub Actions";
+    case "quality":  return "SonarCloud";
+    case "test":     return "SonarCloud";
+    case "security": return "CodeQL + Trivy";
+    case "docker":   return "GitHub Actions";
+    case "approval": return "GitHub PR";
+    case "deploy":   return "CDGraph";
+  }
+}
+
+/** Severity based on category + whether the issue is a hard blocker. */
+function classifySeverity(cat: IssueCategory, isBlocker: boolean): PipelineIssue["severity"] {
+  if (isBlocker) {
+    if (cat === "security" || cat === "build") return "critical";
+    if (cat === "quality"  || cat === "docker") return "high";
+    return "medium";
+  }
+  if (cat === "security") return "high";
+  return "medium";
+}
+
+type RawDetails = Record<string, unknown>;
+
 /**
- * Converts the CDReleaseScorer blocking_reasons + warnings arrays
- * into PipelineIssue[] for the dashboard issue cards.
+ * Build a contextual description from scorer component details.
+ * Always returns a sentence distinct from the issue title.
  */
-function buildIssues(resp: CdScoreResponse): PipelineIssue[] {
-  const clean = (s: string) => s.replace(/ \(score \d+(?:\.\d+)?\/\d+\)$/, "").trim();
+function buildContextualDescription(category: IssueCategory, details: RawDetails): string {
+  const sonar = details.sonar        as Record<string, unknown> | undefined;
+  const sec   = details.security     as Record<string, unknown> | undefined;
+  const pr    = details.pr           as Record<string, unknown> | undefined;
+  const ci    = details.ci           as Record<string, unknown> | undefined;
+  const cov   = details.coverage     as Record<string, unknown> | undefined;
+  const chg   = details.changed_files as Record<string, unknown> | undefined;
+  const mig   = details.migrations   as Record<string, unknown> | undefined;
+
+  switch (category) {
+    case "build": {
+      const failed = (ci?.failed as number | undefined) ?? 0;
+      const total  = (ci?.total  as number | undefined) ?? 0;
+      const names  = (ci?.build_job_names as string[] | undefined) ?? [];
+      if (names.length)
+        return `${failed}/${total} build job(s) failed: ${names.slice(0, 2).join(", ")}.`;
+      return "CI build failed — check GitHub Actions logs for details.";
+    }
+    case "quality": {
+      const status   = sonar?.status as string | undefined;
+      const coverage = sonar?.coverage as string | number | undefined;
+      const bugs     = (sonar?.bugs  as number | undefined) ?? 0;
+      const vulns    = (sonar?.vulns as number | undefined) ?? 0;
+      const cov = (coverage !== undefined && coverage !== "N/A") ? `${coverage}%` : "N/A";
+      if (status === "UNKNOWN")
+        return (sonar?.note as string | undefined)
+          ?? "SonarCloud analysis did not complete (job crashed) — quality gate not verified.";
+      if (!status || status === "NONE" || status === "N/A")
+        return `SonarCloud project key not configured — gate status unknown (coverage: ${cov}, bugs: ${bugs}).`;
+      return `SonarCloud gate ${status} — coverage: ${cov}, bugs: ${bugs}, vulns: ${vulns}.`;
+    }
+    case "test": {
+      const rawCov = (cov?.coverage ?? sonar?.coverage);
+      if (sonar?.status === "UNKNOWN")
+        return "Test coverage unknown — SonarCloud analysis did not complete (job crashed).";
+      if (rawCov === undefined || rawCov === "N/A")
+        return "Test coverage could not be retrieved — SonarCloud project key may not be configured.";
+      return `SonarCloud reports ${rawCov}% test coverage — threshold not met.`;
+    }
+    case "security": {
+      if (sec?.unknown)
+        return (sec?.note as string | undefined)
+          ?? "Security scan incomplete — a CodeQL or Trivy job crashed, vulnerabilities not verified.";
+      const cqCrit = (sec?.codeql_critical as number | undefined) ?? 0;
+      const cqHigh = (sec?.codeql_high     as number | undefined) ?? 0;
+      const tvCrit = (sec?.trivy_critical  as number | undefined) ?? 0;
+      const tvHigh = (sec?.trivy_high      as number | undefined) ?? 0;
+      const parts: string[] = [];
+      if (cqCrit || cqHigh) parts.push(`CodeQL: ${cqCrit} critical, ${cqHigh} high`);
+      if (tvCrit || tvHigh) parts.push(`Trivy: ${tvCrit} critical, ${tvHigh} high`);
+      return parts.length
+        ? parts.join(" · ")
+        : "Security vulnerabilities detected — review GitHub Advanced Security.";
+    }
+    case "approval": {
+      const approvals = (pr?.approvals         as number | undefined) ?? 0;
+      const changes   = (pr?.changes_requested as number | undefined) ?? 0;
+      if (changes > 0)
+        return `${changes} reviewer(s) requested changes — PR cannot be merged as-is.`;
+      return `${approvals} approval(s) found — at least 1 required before deploying.`;
+    }
+    case "docker":
+      return "Docker job failed — check Dockerfile and build context in GitHub Actions.";
+    case "deploy": {
+      const count = (chg?.count as number | undefined) ?? 0;
+      const files = (mig?.files as string[] | undefined) ?? [];
+      if (files.length)
+        return `Migration files detected: ${files.slice(0, 2).join(", ")} — manual review required.`;
+      if (count)
+        return `Large changeset (${count} files changed) — review carefully before deploying.`;
+      return "Deploy gate not met — review all blocking conditions.";
+    }
+  }
+}
+
+/** Extract concrete evidence items (metric values, counts) from scorer details. */
+function buildEvidence(category: IssueCategory, details: RawDetails): string[] {
+  const sonar = details.sonar        as Record<string, unknown> | undefined;
+  const sec   = details.security     as Record<string, unknown> | undefined;
+  const pr    = details.pr           as Record<string, unknown> | undefined;
+  const ci    = details.ci           as Record<string, unknown> | undefined;
+  const cov   = details.coverage     as Record<string, unknown> | undefined;
+  const chg   = details.changed_files as Record<string, unknown> | undefined;
+
+  switch (category) {
+    case "build": {
+      const ev: string[] = [];
+      if (ci?.passed !== undefined) ev.push(`passed: ${ci.passed}`);
+      if (ci?.failed !== undefined) ev.push(`failed: ${ci.failed}`);
+      if (ci?.total  !== undefined) ev.push(`total: ${ci.total}`);
+      return ev;
+    }
+    case "quality": {
+      const ev: string[] = [];
+      const status = sonar?.status as string | undefined;
+      if (status) ev.push(`gate: ${status}`);
+      const coverage = sonar?.coverage;
+      if (coverage !== undefined && coverage !== "N/A") ev.push(`coverage: ${coverage}%`);
+      const bugs  = sonar?.bugs  as number | undefined;
+      const vulns = sonar?.vulns as number | undefined;
+      if (bugs  !== undefined) ev.push(`bugs: ${bugs}`);
+      if (vulns !== undefined) ev.push(`vulns: ${vulns}`);
+      return ev;
+    }
+    case "test": {
+      const rawCov = (cov?.coverage ?? sonar?.coverage);
+      return rawCov !== undefined && rawCov !== "N/A" ? [`coverage: ${rawCov}%`] : [];
+    }
+    case "security": {
+      const ev: string[] = [];
+      const cqCrit = (sec?.codeql_critical as number | undefined) ?? 0;
+      const cqHigh = (sec?.codeql_high     as number | undefined) ?? 0;
+      const tvCrit = (sec?.trivy_critical  as number | undefined) ?? 0;
+      const tvHigh = (sec?.trivy_high      as number | undefined) ?? 0;
+      if (cqCrit || cqHigh) ev.push(`CodeQL ${cqCrit}c/${cqHigh}h`);
+      if (tvCrit || tvHigh) ev.push(`Trivy ${tvCrit}c/${tvHigh}h`);
+      return ev;
+    }
+    case "approval": {
+      const ev: string[] = [];
+      const approvals = pr?.approvals as number | undefined;
+      const chgReq    = pr?.changes_requested as number | undefined;
+      if (approvals !== undefined) ev.push(`approvals: ${approvals}`);
+      if (chgReq) ev.push(`changes requested: ${chgReq}`);
+      return ev;
+    }
+    case "deploy": {
+      const count = chg?.count as number | undefined;
+      return count !== undefined ? [`files changed: ${count}`] : [];
+    }
+    case "docker":
+      return [];
+  }
+}
+
+interface BuildIssuesOpts {
+  repoName:  string;
+  prNumber?: number;
+  steps:     PipelineStep[];
+}
+
+/** Priority order for auto-selecting which job to analyze when a step maps
+ *  to several real GitHub Actions jobs (e.g. "security" = CodeQL + Trivy +
+ *  OWASP Dependency Scan) — picks the first FAILED job matching this order,
+ *  so the most critical scanner is the one analyzed when several fail. */
+const JOB_PRIORITY = ["codeql", "trivy", "container scan", "owasp", "dependency"];
+
+/** Resolves which real GitHub Actions job an issue's "Analyze root cause"
+ *  should target, whether the step maps to one job or several. */
+function resolveJobTarget(
+  stepId: PipelineStepId,
+  steps: PipelineStep[],
+): { jobId?: string; jobName?: string } {
+  const details = steps.find((s) => s.id === stepId)?.details;
+  if (!details) return {};
+
+  if (details.subJobs && details.subJobs.length > 0) {
+    const failed = details.subJobs.filter((j) => j.conclusion === "failure");
+    if (failed.length === 0) {
+      const first = details.subJobs[0];
+      return { jobId: first.jobId, jobName: first.name };
+    }
+    for (const keyword of JOB_PRIORITY) {
+      const match = failed.find((j) => j.name.toLowerCase().includes(keyword));
+      if (match) return { jobId: match.jobId, jobName: match.name };
+    }
+    return { jobId: failed[0].jobId, jobName: failed[0].name };
+  }
+
+  return { jobId: details.jobId, jobName: details.jobName };
+}
+
+/**
+ * Converts CDReleaseScorer blocking_reasons + warnings into PipelineIssue[].
+ *
+ * Each issue carries:
+ *  - category & severity derived from semantic content (not list position)
+ *  - a contextual description built from the scorer's details dict (≠ title)
+ *  - evidence list of real metric values
+ *  - logsUrl from the already-polled step's GitHub Actions job URL
+ *  - prUrl constructed from repo + pr_number
+ *
+ * IDs are content-hash based → stable across re-analyses.
+ */
+function buildIssues(resp: CdScoreResponse, opts: BuildIssuesOpts): PipelineIssue[] {
+  const clean   = (s: string) => s.replace(/ \(score \d+(?:\.\d+)?\/\d+\)$/, "").trim();
+  const details = (resp.details ?? {}) as RawDetails;
+  const prUrl   = opts.prNumber
+    ? `https://github.com/${opts.repoName}/pull/${opts.prNumber}`
+    : undefined;
+
+  const make = (reason: string, isBlocker: boolean): PipelineIssue => {
+    const category    = classifyCategory(reason);
+    const stepId      = categoryToStepId(category);
+    const severity    = classifySeverity(category, isBlocker);
+    const source      = categoryToSource(category);
+    const title       = clean(reason);
+    const description = buildContextualDescription(category, details);
+    const evidence    = buildEvidence(category, details);
+    const logsUrl     = opts.steps.find((s) => s.id === stepId)?.details?.htmlUrl;
+    const { jobId, jobName } = resolveJobTarget(stepId, opts.steps);
+
+    return {
+      id:          isBlocker ? `block-${hashStr(reason)}` : `warn-${hashStr(reason)}`,
+      stepId,
+      category,
+      title,
+      severity,
+      location:    source,
+      description,
+      fixMessage:  isBlocker ? `Resolve blocker: ${title}` : `Improve: ${title}`,
+      evidence,
+      source,
+      logsUrl,
+      prUrl,
+      jobId,
+      jobName,
+      applied:     false,
+    };
+  };
+
   const issues: PipelineIssue[] = [];
-
-  resp.blocking_reasons.forEach((reason, i) => {
-    issues.push({
-      id:          `api-block-${i}`,
-      stepId:      reasonToStepId(reason),
-      title:       clean(reason),
-      severity:    "critical",
-      location:    "—",
-      description: reason,
-      fixMessage:  `Resolve blocker: ${clean(reason)}`,
-      applied:     false,
-    });
-  });
-
-  resp.warnings.forEach((reason, i) => {
-    issues.push({
-      id:          `api-warn-${i}`,
-      stepId:      reasonToStepId(reason),
-      title:       clean(reason),
-      severity:    "medium",
-      location:    "—",
-      description: reason,
-      fixMessage:  `Improve: ${clean(reason)}`,
-      applied:     false,
-    });
-  });
-
+  resp.blocking_reasons.forEach((reason) => issues.push(make(reason, true)));
+  resp.warnings.forEach((reason)         => issues.push(make(reason, false)));
   return issues;
 }
 
 /**
- * Rebuilds the full PipelineStep[] from a CDScoreResponse.
- * Normalises absolute component scores to 0-100 and derives status/description.
+ * Applies the CDReleaseScorer result to the pipeline steps.
+ *
+ * "Polling = vérité" : the real GitHub Actions job statuses (build, sonar,
+ * security, docker) are owned EXCLUSIVELY by pollRunStatus() and must NEVER be
+ * overwritten by cd/score — otherwise the dashboard contradicts GitHub Actions.
+ *
+ * cd/score only governs the deployment-readiness dimension, so it updates:
+ *   - connect  (PR approval — a deploy gate, not a CI job)
+ *   - deploy   (Deploy Readiness — the CD verdict + changeset/migration risk)
+ * Every other step is returned untouched (keeps its polled status).
  */
 function buildStepsFromCdScore(
   prevSteps: PipelineStep[],
@@ -231,146 +593,49 @@ function buildStepsFromCdScore(
   const cs = resp.component_scores;
   const elapsed = `${resp.elapsed_seconds.toFixed(1)}s`;
 
-  const build_pct    = toPct("ci_build",       cs.ci_build       ?? 0);
-  const sonarG_pct   = toPct("sonar_gate",     cs.sonar_gate     ?? 0);
-  const cov_pct      = toPct("test_coverage",  cs.test_coverage  ?? 0);
-  const sonar_pct    = Math.round((sonarG_pct + cov_pct) / 2);
-  const security_pct = toPct("security_scans", cs.security_scans ?? 0);
   const connect_pct  = toPct("pr_approval",    cs.pr_approval    ?? 0);
   const chg_pct      = toPct("changed_files",  cs.changed_files  ?? 0);
   const mig_pct      = toPct("migration_risk", cs.migration_risk ?? 0);
-  const deploy_pct   = Math.round((chg_pct + mig_pct) / 2);
-
-  const blocked = resp.verdict === "DEPLOY_BLOCKED";
 
   const byStep = (id: PipelineStepId, arr: string[]) =>
-    arr.filter((r) => reasonToStepId(r) === id);
+    arr.filter((r) => categoryToStepId(classifyCategory(r)) === id);
+
+  // "GitHub Connection" reflects connectivity, NOT PR approval. The connection
+  // already succeeded at declare time (score 100), so cd/score must not flip it
+  // to FAILED. PR-approval is a deployment gate → surfaced on Deploy Readiness.
+  // Deploy Readiness aggregates the actual deploy gates: PR approval + changeset
+  // risk + migration risk. This is the only card cd/score writes to.
+  const deployScore = Math.round((connect_pct + chg_pct + mig_pct) / 3);
 
   return prevSteps.map((step): PipelineStep => {
     switch (step.id) {
-      case "connect":
-        return {
-          ...step,
-          status: scoreToStatus(connect_pct),
-          score:  connect_pct,
-          duration: elapsed,
-          description:
-            connect_pct >= 80
-              ? "Repository connected. PR reviewed and approved."
-              : connect_pct >= 40
-                ? "Connected. PR approval pending or single reviewer only."
-                : "No PR approvals — direct push to main branch detected.",
-          details: {
-            subScores: [{ label: "PR Approval", score: cs.pr_approval ?? 0, max: 15, pct: connect_pct }],
-            blockers:  byStep("connect", resp.blocking_reasons),
-            warnings:  byStep("connect", resp.warnings),
-          },
-        };
-
-      case "generate":
-        return {
-          ...step,
-          status: "success",
-          score:  100,
-          duration: "—",
-          description: "Workflow structure validated and registered.",
-          details: { subScores: [], blockers: [], warnings: [] },
-        };
-
-      case "build":
-        return {
-          ...step,
-          status: scoreToStatus(build_pct),
-          score:  build_pct,
-          duration: elapsed,
-          description:
-            build_pct >= 80
-              ? "Build and tests passed. All GitHub check runs succeeded."
-              : build_pct >= 40
-                ? "Build passed with partial check run failures."
-                : "CI build failed or no completed runs found for this repo.",
-          details: {
-            subScores: [{ label: "CI Build", score: cs.ci_build ?? 0, max: 25, pct: build_pct }],
-            blockers:  byStep("build", resp.blocking_reasons),
-            warnings:  byStep("build", resp.warnings),
-          },
-        };
-
-      case "sonar":
-        return {
-          ...step,
-          status: scoreToStatus(sonar_pct),
-          score:  sonar_pct,
-          duration: elapsed,
-          description:
-            sonar_pct >= 80
-              ? "Quality gate passed. Coverage meets threshold."
-              : sonar_pct >= 40
-                ? "Quality gate in WARNING state — review SonarCloud issues."
-                : "Quality gate FAILED. Coverage or reliability issues blocking deploy.",
-          details: {
-            subScores: [
-              { label: "Quality Gate",  score: cs.sonar_gate    ?? 0, max: 20, pct: sonarG_pct },
-              { label: "Test Coverage", score: cs.test_coverage ?? 0, max: 10, pct: cov_pct   },
-            ],
-            blockers: byStep("sonar", resp.blocking_reasons),
-            warnings: byStep("sonar", resp.warnings),
-          },
-        };
-
-      case "security":
-        return {
-          ...step,
-          status: scoreToStatus(security_pct),
-          score:  security_pct,
-          duration: elapsed,
-          description:
-            security_pct >= 80
-              ? "No critical vulnerabilities. CodeQL and Trivy scans clean."
-              : security_pct >= 40
-                ? "High severity issues found — review CodeQL or Trivy report."
-                : "Critical security vulnerabilities detected. Deploy is blocked.",
-          details: {
-            subScores: [{ label: "Security Scans", score: cs.security_scans ?? 0, max: 20, pct: security_pct }],
-            blockers:  byStep("security", resp.blocking_reasons),
-            warnings:  byStep("security", resp.warnings),
-          },
-        };
-
-      case "docker":
-        return {
-          ...step,
-          status: blocked ? "idle" : "success",
-          score:  blocked ? 0 : 100,
-          duration: blocked ? "—" : elapsed,
-          description: blocked
-            ? "Docker publish blocked until all critical issues are resolved."
-            : "Image ready to build and publish to container registry.",
-          details: { subScores: [], blockers: [], warnings: [] },
-        };
-
       case "deploy":
         return {
           ...step,
-          status: scoreToStatus(deploy_pct),
-          score:  deploy_pct,
+          status: scoreToStatus(deployScore),
+          score:  deployScore,
           duration: elapsed,
           description:
-            deploy_pct >= 80
-              ? "Low-risk changeset. No migration or infra files detected."
-              : deploy_pct >= 40
-                ? "Medium risk — large changeset or migration files present."
-                : "High risk: DB migrations or k8s/infra changes require manual review.",
+            deployScore >= 80
+              ? "Ready to deploy. PR approved, low-risk changeset."
+              : deployScore >= 40
+                ? "Deploy with caution — review PR approval or changeset risk."
+                : "Deploy blocked — missing PR approval or high-risk changes.",
           details: {
             subScores: [
-              { label: "Changed Files",  score: cs.changed_files  ?? 0, max: 5, pct: chg_pct },
-              { label: "Migration Risk", score: cs.migration_risk ?? 0, max: 5, pct: mig_pct },
+              { label: "PR Approval",    score: cs.pr_approval    ?? 0, max: 15, pct: connect_pct },
+              { label: "Changed Files",  score: cs.changed_files  ?? 0, max: 5,  pct: chg_pct },
+              { label: "Migration Risk", score: cs.migration_risk ?? 0, max: 5,  pct: mig_pct },
             ],
-            blockers: byStep("deploy", resp.blocking_reasons),
-            warnings: byStep("deploy", resp.warnings),
+            // Deploy-related blockers/warnings (PR approval + changeset risk)
+            blockers: [...byStep("connect", resp.blocking_reasons), ...byStep("deploy", resp.blocking_reasons)],
+            warnings: [...byStep("connect", resp.warnings),         ...byStep("deploy", resp.warnings)],
           },
         };
 
+      // connect → stays as set by declare (connection succeeded, score 100).
+      // build / sonar / security / docker / generate → keep the polled status.
+      // GitHub Actions is the single source of truth for these.
       default:
         return step;
     }
@@ -445,7 +710,16 @@ export const useCicdStore = create<CiCdState>((set, get) => ({
   selectedPr:       null,
   activeRunId:      null,
   activeRunUrl:     "",
+  lastRunId:        null,
   pollingRun:       false,
+
+  cdAnalyzing:      false,
+  cdPreview:        null,
+  cdPreviewError:   "",
+
+  merging:          false,
+  mergeResult:      null,
+  mergeError:       "",
 
   // ── Setters ───────────────────────────────────────────────────────────────
 
@@ -541,6 +815,9 @@ export const useCicdStore = create<CiCdState>((set, get) => ({
       lastActionMessage: "Pushing CI/CD files and triggering pipeline…",
       activeRunId:       null,
       activeRunUrl:      "",
+      // A new run invalidates any merge result/preview tied to the previous one.
+      mergeResult:       null,
+      mergeError:        "",
       steps: initialSteps.map((s) =>
         s.id === "connect" || s.id === "generate"
           ? { ...s, status: "running" }
@@ -575,12 +852,19 @@ export const useCicdStore = create<CiCdState>((set, get) => ({
         connecting:        false,
         activeRunId:       runId,
         activeRunUrl:      runUrl,
+        lastRunId:         runId ?? get().lastRunId,
         lastActionMessage: runId
           ? `Pipeline triggered (run #${runId}). Monitoring in real time…`
           : `Files ready. ${generateDesc}`,
         steps: initialSteps.map((s) => {
           if (s.id === "connect") return { ...s, status: "success", score: 100, duration: `${elapsed.toFixed(1)}s`, description: connectDesc };
-          if (s.id === "generate") return { ...s, status: runId ? "running" : "success", score: runId ? 0 : 100, description: generateDesc };
+          // generate = SUCCESS when files are already up to date, regardless of runId
+          if (s.id === "generate") return {
+            ...s,
+            status: pushed.length > 0 ? (runId ? "running" : "success") : "success",
+            score:  pushed.length > 0 ? (runId ? 0 : 100) : 100,
+            description: generateDesc,
+          };
           if (runId) return { ...s, status: "running" };
           return s;
         }),
@@ -608,7 +892,7 @@ export const useCicdStore = create<CiCdState>((set, get) => ({
   // Updates: all 7 step scores, global score, verdict, issues list.
 
   analyzePipeline: async () => {
-    const { pipelineDeclared, repoName, connecting, analyzing } = get();
+    const { pipelineDeclared, repoName, connecting, analyzing, activeRunId } = get();
 
     if (connecting || analyzing) return;
 
@@ -620,25 +904,48 @@ export const useCicdStore = create<CiCdState>((set, get) => ({
       return;
     }
 
+    // Analysis only runs AFTER the pipeline has finished on GitHub Actions.
+    // While activeRunId is set, the run is still polling → block analysis so
+    // the CD score reflects the real, completed job outcomes.
+    if (activeRunId) {
+      set({
+        lastActionMessage:
+          "Pipeline still running on GitHub Actions — wait for it to complete before analyzing.",
+      });
+      return;
+    }
+
     set({
       analyzing:         true,
       apiError:          "",
-      lastActionMessage: "Computing release readiness across 7 components…",
+      lastActionMessage: "Computing release readiness (deploy gate + CD verdict)…",
+      // Only Deploy Readiness spins — every other card (connect + the real CI
+      // jobs) keeps its existing status untouched.
       steps: get().steps.map((s) =>
-        s.status !== "failed" ? { ...s, status: "running" } : s,
+        s.id === "deploy" && s.status !== "failed"
+          ? { ...s, status: "running" }
+          : s,
       ),
     });
 
     try {
-      const { selectedPr } = get();
+      const { selectedPr, lastRunId } = get();
+      const projectKey = await resolveSonarProjectKey();
+
       const resp    = await cdScore({
-        repo:      repoName,
-        pr_number: selectedPr?.number,
-        sha:       selectedPr?.sha,
-        branch:    selectedPr?.branch,
+        repo:        repoName,
+        run_id:      lastRunId ?? "",
+        pr_number:   selectedPr?.number,
+        sha:         selectedPr?.sha,
+        branch:      selectedPr?.branch,
+        project_key: projectKey,
       });
       const verdict = mapVerdict(resp.verdict);
-      const issues  = buildIssues(resp);
+      const issues  = buildIssues(resp, {
+        repoName,
+        prNumber: selectedPr?.number,
+        steps:    get().steps,
+      });
       const steps   = buildStepsFromCdScore(get().steps, resp);
       const score   = Math.round(resp.score);
 
@@ -650,11 +957,10 @@ export const useCicdStore = create<CiCdState>((set, get) => ({
       if (warnCount)  msg += ` ${warnCount} warning(s) detected.`;
       if (!blockCount && !warnCount) msg += " Pipeline is clear for deployment.";
 
-      // ── Generate Dockerfile + docker-compose at Docker step time ──────────
-      // Only when Docker step is active (not idle/blocked), and not already generated.
-      const dockerStep   = steps.find((s) => s.id === "docker");
+      // ── Generate Dockerfile + docker-compose for the file preview ─────────
+      // Fetch once after analysis, independent of the (polled) docker job state.
       const alreadyHasDocker = get().generatedFiles.some((f) => f.stage === "docker");
-      if (dockerStep && dockerStep.status !== "idle" && !alreadyHasDocker) {
+      if (!alreadyHasDocker) {
         generateFiles({ repo: repoName, branch: get().branch || "main" })
           .then((genResp) => {
             const dockerFiles = genResp.files.filter((f) => f.stage === "docker");
@@ -679,40 +985,76 @@ export const useCicdStore = create<CiCdState>((set, get) => ({
       set({
         analyzing: false,
         apiError:  msg,
+        // Only revert Deploy Readiness if we put it into "running" — leave the
+        // connect card and the real CI job statuses (from polling) untouched.
         steps: get().steps.map((s) =>
-          s.status === "running" ? { ...s, status: "idle" } : s,
+          s.id === "deploy" && s.status === "running"
+            ? { ...s, status: "idle" }
+            : s,
         ),
       });
     }
   },
 
-  // ── Apply Fix (local — no backend endpoint) ───────────────────────────────
+  // ── Analyze Issue → POST /api/ci/analyze (PipelineFailureAnalyzer) ─────────
+  //
+  // Uniquement pour les issues CI (build, sonar, security) qui ont des logs
+  // GitHub Actions réels. Les issues CD (deploy, connect) n'appellent pas
+  // ce endpoint — elles affichent un message statique côté composant.
+  //
+  // globalScore et verdict ne sont JAMAIS modifiés ici.
+  // Ils ne changent qu'après un appel réel à analyzePipeline() (cd/score).
 
-  applyFix: (issueId) => {
-    const issue = get().issues.find((item) => item.id === issueId);
-    if (!issue) return;
-
-    const updatedIssues = get().issues.map((item) =>
-      item.id === issueId ? { ...item, applied: true } : item,
-    );
-    const allApplied = updatedIssues.every((item) => item.applied);
+  analyzeIssue: async (issueId: string) => {
+    const { issues, repoName, selectedPr, lastRunId } = get();
+    const issue = issues.find((item) => item.id === issueId);
+    if (!issue || issue.analysing) return;
 
     set({
-      issues:            updatedIssues,
-      globalScore:       allApplied ? 91 : Math.min(88, get().globalScore + 6),
-      verdict:           allApplied ? "READY" : "WARNING",
-      lastActionMessage: issue.fixMessage,
-      steps: get().steps.map((step) => {
-        const related = updatedIssues.filter((item) => item.stepId === step.id);
-        if (!related.length) return step;
-        const hasOpen = related.some((item) => !item.applied);
-        return {
-          ...step,
-          status: hasOpen ? step.status : "success",
-          score:  hasOpen ? Math.min(85, step.score + 10) : 100,
-        };
-      }),
+      issues: issues.map((item) =>
+        item.id === issueId ? { ...item, analysing: true } : item,
+      ),
     });
+
+    try {
+      const result = await ciAnalyze({
+        repo:         repoName,
+        run_id:       lastRunId ?? "",
+        pr_number:    selectedPr?.number,
+        branch:       selectedPr?.branch ?? "",
+        // Target the exact job this issue is about (when known) instead of
+        // letting the backend guess the failed stage from the whole run.
+        job_id:       issue.jobId,
+        stage_failed: issue.jobName,
+      });
+
+      set({
+        issues: get().issues.map((item) =>
+          item.id === issueId
+            ? {
+                ...item,
+                analysing: false,
+                applied:   true,
+                analysis: {
+                  root_cause:    result.root_cause    || "Aucune cause racine identifiée.",
+                  suggested_fix: result.suggested_fix || "Consulter les logs GitHub Actions.",
+                  source:        (result.analysis_source as IssueAnalysis["source"]) || "none",
+                  confidence:    result.confidence ?? 0,
+                  analyzedJob:   result.stage_failed || issue.jobName || undefined,
+                },
+              }
+            : item,
+        ),
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Analyse échouée.";
+      set({
+        issues: get().issues.map((item) =>
+          item.id === issueId ? { ...item, analysing: false } : item,
+        ),
+        lastActionMessage: `Erreur analyse issue : ${msg}`,
+      });
+    }
   },
 
   // ── Open Pull Request → POST /api/ci/open-pr ─────────────────────────────
@@ -782,6 +1124,16 @@ export const useCicdStore = create<CiCdState>((set, get) => ({
       generatedFiles:    [],
       projectDetection:  null,
       prUrl:             "",
+      activeRunId:       null,
+      activeRunUrl:      "",
+      lastRunId:         null,
+      pollingRun:        false,
+      cdAnalyzing:       false,
+      cdPreview:         null,
+      cdPreviewError:    "",
+      merging:           false,
+      mergeResult:       null,
+      mergeError:        "",
     })),
 
   // ── PR Picker ─────────────────────────────────────────────────────────────
@@ -814,45 +1166,109 @@ export const useCicdStore = create<CiCdState>((set, get) => ({
     try {
       const status = await ciRunStatus(repoName, activeRunId);
 
-      // Map jobs → step statuses
-      const jobsByStep: Record<string, { status: string; conclusion: string | null }> = {};
+      // Group ALL jobs by step — a step_id can map to several real GitHub
+      // Actions jobs (e.g. "security" covers CodeQL + Dependency Scan +
+      // Trivy). Every job is kept; none are dropped in favor of another.
+      const jobsByStep: Record<string, RawCiJobStatus[]> = {};
       for (const job of status.jobs) {
-        // Keep worst state per step (in_progress > queued > completed)
-        const prev = jobsByStep[job.step_id];
-        if (!prev || job.status === "in_progress" || (job.status === "completed" && prev.status !== "in_progress")) {
-          jobsByStep[job.step_id] = { status: job.status, conclusion: job.conclusion };
-        }
+        if (!jobsByStep[job.step_id]) jobsByStep[job.step_id] = [];
+        jobsByStep[job.step_id].push(job);
       }
 
-      const toStepStatus = (s: string, c: string | null): PipelineStepStatus => {
-        if (s === "queued")      return "idle";
-        if (s === "in_progress") return "running";
-        if (c === "success")     return "success";
-        if (c === "failure")     return "failed";
-        if (c === "skipped")     return "idle";
+      /** Aggregates a group of jobs mapped to the same step — worst case
+       *  wins: any running/failure trumps a partial success, so a card never
+       *  looks "clean" while one of its underlying jobs is actually failing. */
+      const aggregateStatus = (jobs: RawCiJobStatus[]): PipelineStepStatus => {
+        if (jobs.some((j) => j.status === "in_progress")) return "running";
+        if (jobs.some((j) => j.conclusion === "failure"))  return "failed";
+        if (jobs.every((j) => j.conclusion === "success")) return "success";
+        // queued, skipped, cancelled, null → idle (visually neutral)
         return "idle";
+      };
+
+      const stepDescription = (step: PipelineStep, jobs: RawCiJobStatus[]): string => {
+        if (jobs.length === 1) {
+          const job = jobs[0];
+          if (job.conclusion === "success")  return `${step.label} passed.`;
+          if (job.conclusion === "failure") {
+            return job.failed_step
+              ? `${step.label} failed at step: "${job.failed_step}".`
+              : `${step.label} failed — check GitHub Actions logs.`;
+          }
+          if (job.conclusion === "skipped")  return `${step.label} skipped — conditional job not triggered on this run.`;
+          if (job.status    === "in_progress") return `${step.label} running…`;
+          if (job.status    === "queued")    return `${step.label} queued — waiting for previous jobs.`;
+          return step.description;
+        }
+        // Multiple underlying jobs — name the ones that actually failed
+        // instead of collapsing them into a single pass/fail verdict.
+        const failed  = jobs.filter((j) => j.conclusion === "failure");
+        const running = jobs.filter((j) => j.status === "in_progress");
+        if (failed.length)  return `${failed.length}/${jobs.length} job(s) failed: ${failed.map((j) => j.name).join(", ")}.`;
+        if (running.length) return `${step.label} running (${jobs.length} jobs)…`;
+        if (jobs.every((j) => j.conclusion === "success")) return `${step.label} passed (${jobs.length} jobs).`;
+        return step.description;
       };
 
       const runFinished = status.status === "completed";
 
       set((state) => ({
-        pollingRun:   false,
-        activeRunId:  runFinished ? null : activeRunId,
+        pollingRun:  false,
+        activeRunId: runFinished ? null : activeRunId,
         steps: state.steps.map((step) => {
           if (step.id === "connect" || step.id === "generate") return step;
-          const job = jobsByStep[step.id];
-          if (!job) return step;
+
+          const jobs = jobsByStep[step.id];
+
+          // No job found for this step after the run has completed → not configured.
+          if (!jobs || jobs.length === 0) {
+            if (runFinished && step.id === "docker") {
+              return {
+                ...step,
+                description: "Docker Publish not configured — no publish job found in this workflow.",
+              };
+            }
+            return step;
+          }
+
+          const newStatus = aggregateStatus(jobs);
+          const newScore  =
+            newStatus === "success" ? 100 :
+            newStatus === "failed"  ? 0   :
+            step.score;
+          const maxDuration = Math.max(0, ...jobs.map((j) => j.duration_s || 0));
+
           return {
             ...step,
-            status:      toStepStatus(job.status, job.conclusion),
-            score:       job.conclusion === "success" ? 100 : job.conclusion === "failure" ? 0 : step.score,
-            description: job.conclusion === "success"
-              ? `${step.label} passed.`
-              : job.conclusion === "failure"
-                ? `${step.label} failed — check GitHub Actions logs.`
-                : job.status === "in_progress"
-                  ? `${step.label} running…`
-                  : step.description,
+            status:      newStatus,
+            score:       newScore,
+            duration:    maxDuration > 0 ? `${maxDuration.toFixed(1)}s` : step.duration,
+            description: stepDescription(step, jobs),
+            details: jobs.length === 1
+              ? {
+                  subScores:   step.details?.subScores  ?? [],
+                  blockers:    step.details?.blockers   ?? [],
+                  warnings:    step.details?.warnings   ?? [],
+                  jobSteps:    jobs[0].steps,
+                  failedStep:  jobs[0].failed_step || undefined,
+                  htmlUrl:     jobs[0].html_url    || undefined,
+                  jobId:       jobs[0].id           || undefined,
+                  jobName:     jobs[0].name         || undefined,
+                }
+              : {
+                  subScores:   step.details?.subScores  ?? [],
+                  blockers:    step.details?.blockers   ?? [],
+                  warnings:    step.details?.warnings   ?? [],
+                  subJobs:     jobs.map((j) => ({
+                    jobId:       j.id || undefined,
+                    name:        j.name,
+                    status:      j.status,
+                    conclusion:  j.conclusion,
+                    jobSteps:    j.steps,
+                    failedStep:  j.failed_step || undefined,
+                    htmlUrl:     j.html_url    || undefined,
+                  })),
+                },
           };
         }),
         lastActionMessage: runFinished
@@ -864,6 +1280,73 @@ export const useCicdStore = create<CiCdState>((set, get) => ({
       }));
     } catch {
       set({ pollingRun: false });
+    }
+  },
+
+  // ── Deployment Intelligence preview → POST /api/cd/analyze ───────────────
+  //
+  // Runs the full CDGraph (9 nodes: fetch_deployment → pre_deploy_risk_score
+  // → check_environment → monitor_health → [analyze_failure → suggest_
+  // rollback] → post_deploy_report → index_result → notify), on demand and
+  // side-effect free (dry_run — no Redis persistence, no PR comment).
+  //
+  // Exists because workflow_dispatch (how this dashboard always triggers
+  // pipelines) never satisfies the generated publish/deploy jobs'
+  // `event_name == 'push'` condition, so the graph's real automatic trigger
+  // (CIPoller reacting to a completed publish/deploy job) is otherwise
+  // never reachable from here.
+
+  analyzeDeployment: async () => {
+    const { repoName, selectedPr, lastRunId, cdAnalyzing } = get();
+    if (cdAnalyzing) return;
+
+    if (!repoName) {
+      set({ cdPreviewError: "Select a GitHub repository first." });
+      return;
+    }
+
+    set({ cdAnalyzing: true, cdPreviewError: "" });
+
+    try {
+      const projectKey = await resolveSonarProjectKey();
+      const resp = await cdAnalyze({
+        repo:        repoName,
+        run_id:      lastRunId ?? "",
+        pr_number:   selectedPr?.number,
+        sha:         selectedPr?.sha,
+        branch:      selectedPr?.branch,
+        project_key: projectKey,
+      });
+      set({ cdAnalyzing: false, cdPreview: resp });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Unexpected error contacting /api/cd/analyze.";
+      set({ cdAnalyzing: false, cdPreviewError: msg });
+    }
+  },
+
+  // ── Merge PR → POST /api/ci/merge-pr ──────────────────────────────────────
+  //
+  // Real GitHub merge (squash) of the selected PR into main. This is the only
+  // way to satisfy the generated publish/deploy jobs' `event_name == 'push'`
+  // condition — the dashboard's workflow_dispatch trigger never does. The UI
+  // only surfaces this once the polled GitHub Actions jobs finish clean.
+
+  mergePullRequest: async () => {
+    const { repoName, selectedPr, merging } = get();
+    if (merging) return;
+    if (!selectedPr) {
+      set({ mergeError: "Select a pull request first." });
+      return;
+    }
+
+    set({ merging: true, mergeError: "" });
+
+    try {
+      const resp = await mergePr({ repo: repoName, pr_number: selectedPr.number });
+      set({ merging: false, mergeResult: resp });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Unexpected error contacting /api/ci/merge-pr.";
+      set({ merging: false, mergeError: msg });
     }
   },
 }));
